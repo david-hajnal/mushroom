@@ -342,11 +342,42 @@ const CONDITION_TEXT = {
   3: "OVERCAST",
 };
 
+const CONDITION_ICON = {
+  0: "wx-clear",
+  1: "wx-clear",
+  2: "wx-partly-cloudy",
+  3: "wx-overcast",
+  45: "wx-fog",
+  48: "wx-fog",
+  51: "wx-drizzle",
+  53: "wx-drizzle",
+  55: "wx-drizzle",
+  61: "wx-rain",
+  63: "wx-rain",
+  65: "wx-rain",
+  66: "wx-rain",
+  67: "wx-rain",
+  71: "wx-snow",
+  73: "wx-snow",
+  75: "wx-snow",
+  77: "wx-snow",
+  80: "wx-rain",
+  81: "wx-rain",
+  82: "wx-rain",
+  85: "wx-snow",
+  86: "wx-snow",
+  95: "wx-thunder",
+  96: "wx-thunder",
+  99: "wx-thunder",
+};
+
 function renderWeather(section) {
   if (!section) return;
   const temp = section.temperature_c;
   $("wx-temp").textContent =
     Number.isFinite(temp) ? temp.toFixed(1) : "--";
+  const icon = CONDITION_ICON[section.condition_code] ?? "wx-unknown";
+  $("wx-icon").src = `assets/icons/${icon}.svg`;
   $("wx-condition").textContent =
     CONDITION_TEXT[section.condition_code] ?? "—";
   $("wx-pressure").textContent =
