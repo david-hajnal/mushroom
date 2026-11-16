@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use tokio::sync::RwLock;
 
-use crate::api::{Departure, Status, TransitSection};
+use crate::api::{Departure, Status, TransitMode, TransitSection};
 use crate::backoff::{retry_after_from_response, FetchError, RetryState};
 use crate::config::TransitConfig;
 
@@ -47,6 +47,8 @@ struct FutarData {
 
 #[derive(Debug, Deserialize)]
 struct FutarEntry {
+    #[serde(rename = "stopId", default)]
+    stop_id: Option<String>,
     #[serde(rename = "stopTimes")]
     stop_times: Vec<FutarStopTime>,
 }
@@ -57,7 +59,8 @@ struct FutarEntry {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FutarStopTime {
-    stop_id: String,
+    #[serde(default)]
+    stop_id: Option<String>,
     stop_headsign: String,
     departure_time: i64,
     #[serde(default)]
@@ -77,6 +80,8 @@ struct FutarReferences {
 #[serde(rename_all = "camelCase")]
 struct FutarRoute {
     short_name: String,
+    #[serde(rename = "type", default)]
+    vehicle_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +93,20 @@ struct FutarTrip {
 // ===========================================================================
 // Parsing + mapping to the API's `Departure` shape
 // ===========================================================================
+
+// FUTÁR TraverseMode values, not route-number heuristics.
+// Schema: https://opendata.bkk.hu/docs/futar-openapi.yaml The published schema
+// has no night-service discriminator: retain the underlying vehicle mode.
+fn route_mode(vehicle_type: Option<&str>) -> TransitMode {
+    match vehicle_type {
+        Some("TRAM") => TransitMode::Tram,
+        Some("BUS") => TransitMode::Bus,
+        Some("TROLLEYBUS") => TransitMode::Trolleybus,
+        Some("SUBWAY") => TransitMode::Metro,
+        Some("SUBURBAN_RAILWAY") => TransitMode::Hev,
+        _ => TransitMode::Unknown,
+    }
+}
 
 /// Format an epoch-seconds instant as an RFC 3339 `...Z` timestamp (second
 /// precision), matching the spec §5 examples.
@@ -110,9 +129,10 @@ fn parse_rfc3339(s: &str) -> Option<i64> {
 fn map_stop_time(
     st: &FutarStopTime,
     references: &FutarReferences,
+    stop_id: &str,
 ) -> Option<Departure> {
     let route_id = references.trips.get(&st.trip_id)?.route_id.clone();
-    let route = references.routes.get(&route_id)?.short_name.clone();
+    let route = references.routes.get(&route_id)?;
 
     let scheduled = st.departure_time;
     let predicted = st.predicted_departure_time;
@@ -120,8 +140,9 @@ fn map_stop_time(
     let delay_seconds = predicted.unwrap_or(scheduled) - scheduled;
 
     Some(Departure {
-        stop_id: st.stop_id.clone(),
-        route,
+        stop_id: stop_id.to_string(),
+        route: route.short_name.clone(),
+        mode: route_mode(route.vehicle_type.as_deref()),
         destination: st.stop_headsign.clone(),
         scheduled_time: format_rfc3339(scheduled),
         predicted_time: predicted.map(format_rfc3339),
@@ -142,7 +163,9 @@ pub fn parse_futar(body: &str) -> Result<Vec<Departure>, FetchError> {
     let references = &resp.data.references;
     let mut out: Vec<Departure> = Vec::with_capacity(resp.data.entry.stop_times.len());
     for st in &resp.data.entry.stop_times {
-        if let Some(dep) = map_stop_time(st, references) {
+        let stop_id = st.stop_id.as_deref().or(resp.data.entry.stop_id.as_deref())
+            .ok_or_else(|| FetchError::Parse("missing stopId on stop time and entry".into()))?;
+        if let Some(dep) = map_stop_time(st, references, stop_id) {
             out.push(dep);
         }
     }
@@ -376,7 +399,7 @@ impl TransitCache {
 /// can be logged safely (Slice 6 secret redaction).
 fn describe_fetch_error(err: &FetchError) -> String {
     match err {
-        FetchError::Network(e) => format!("network: {e}"),
+        FetchError::Network(_) => "network request failed".into(),
         FetchError::Http { status, .. } => format!("non-2xx status: {status}"),
         FetchError::Parse(msg) => format!("parse: {msg}"),
         FetchError::Other(msg) => msg.clone(),
@@ -396,11 +419,32 @@ pub fn build_transit_section(
     fallback: TransitSection,
 ) -> TransitSection {
     match departures {
-        Some(items) => TransitSection {
-            updated_at: now,
-            status,
-            departures: items,
-        },
+        Some(items) => {
+            // Re-filter at serve time: drop departures whose effective time
+            // (predicted, else scheduled) is already in the past relative to the
+            // request-time `now`. The fetch-time filter used the fetch instant;
+            // a cached or stale snapshot may now contain entries that have
+            // since departed. If `now` is unparseable, keep all departures.
+            let items = match parse_rfc3339(&now) {
+                Some(now_secs) => items
+                    .into_iter()
+                    .filter(|d| {
+                        let effective =
+                            parse_rfc3339(d.predicted_time.as_deref().unwrap_or(&d.scheduled_time));
+                        match effective {
+                            Some(t) => t >= now_secs,
+                            None => true, // unparseable departure time: keep
+                        }
+                    })
+                    .collect(),
+                None => items,
+            };
+            TransitSection {
+                updated_at: now,
+                status,
+                departures: items,
+            }
+        }
         None => TransitSection {
             updated_at: now,
             status: Status::Unavailable,
@@ -416,6 +460,34 @@ pub fn build_transit_section(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_metadata_controls_mode_without_number_heuristics() {
+        for (metadata, expected) in [
+            (serde_json::json!("TRAM"), TransitMode::Tram),
+            (serde_json::json!("BUS"), TransitMode::Bus),
+            (serde_json::json!("TROLLEYBUS"), TransitMode::Trolleybus),
+            (serde_json::json!("SUBWAY"), TransitMode::Metro),
+            (serde_json::json!("SUBURBAN_RAILWAY"), TransitMode::Hev),
+            (serde_json::json!("FERRY"), TransitMode::Unknown),
+            (serde_json::json!("FUTURE_MODE"), TransitMode::Unknown),
+            (serde_json::Value::Null, TransitMode::Unknown),
+        ] {
+            let mut body: serde_json::Value = serde_json::from_str(&sample_body()).unwrap();
+            for route in body["data"]["references"]["routes"].as_object_mut().unwrap().values_mut() {
+                route["type"] = metadata.clone();
+                route["shortName"] = serde_json::json!("980");
+            }
+            let deps = parse_futar(&body.to_string()).unwrap();
+            assert_eq!(deps.len(), 2);
+            assert!(deps.iter().all(|dep| dep.mode == expected));
+        }
+        let mut body: serde_json::Value = serde_json::from_str(&sample_body()).unwrap();
+        for route in body["data"]["references"]["routes"].as_object_mut().unwrap().values_mut() {
+            route.as_object_mut().unwrap().remove("type");
+        }
+        assert!(parse_futar(&body.to_string()).unwrap().iter().all(|dep| dep.mode == TransitMode::Unknown));
+    }
 
     /// A FUTÁR-shaped response body with one realtime (on-time) departure and
     /// one schedule-only departure. The base epoch is the current instant so
@@ -483,6 +555,26 @@ mod tests {
         assert_eq!(dep.destination, "Keleti pályaudvar");
     }
 
+    #[test]
+    fn parse_futar_stop_id_on_entry() {
+        let mut body: serde_json::Value = serde_json::from_str(&sample_body()).unwrap();
+        body["data"]["entry"]["stopId"] = serde_json::json!("BKK_F00084");
+        for item in body["data"]["entry"]["stopTimes"].as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("stopId");
+        }
+        let deps = parse_futar(&body.to_string()).expect("entry supplies stop ID");
+        assert_eq!(deps.len(), 2);
+        assert!(deps.iter().all(|dep| dep.stop_id == "BKK_F00084"));
+
+        body["data"]["entry"]["stopTimes"][0]["stopId"] = serde_json::json!("BKK_F00083");
+        let deps = parse_futar(&body.to_string()).expect("per-departure ID takes priority");
+        assert_eq!(deps[0].stop_id, "BKK_F00083");
+        assert_eq!(deps[1].stop_id, "BKK_F00084");
+
+        body["data"]["entry"].as_object_mut().unwrap().remove("stopId");
+        assert!(matches!(parse_futar(&body.to_string()), Err(FetchError::Parse(_))));
+    }
+
     /// A realtime departure whose predicted time is later than the scheduled
     /// time maps to a positive `delay_seconds` (the "DELAYED" case).
     #[test]
@@ -548,6 +640,7 @@ mod tests {
 
     fn dep(route: &str, scheduled: i64, predicted: Option<i64>) -> Departure {
         Departure {
+            mode: TransitMode::Unknown,
             stop_id: "BKK:1".into(),
             route: route.into(),
             destination: "D".into(),
@@ -654,6 +747,50 @@ mod tests {
         assert_eq!(section.status, Status::Unavailable);
         assert_eq!(section.departures.len(), 1, "fallback departures retained");
         assert_eq!(section.updated_at, "now");
+    }
+
+    /// A departure whose effective time (predicted, else scheduled) is in the
+    /// past relative to the request-time `now` is dropped at serve time, while
+    /// a future one is kept. This covers both the Fresh (cached within interval)
+    /// and Stale (last-good) paths, since both flow through
+    /// `build_transit_section` (acceptance criterion: "drop already-departed
+    /// transit entries at serve time").
+    #[test]
+    fn build_transit_section_drops_past_departures_at_serve_time() {
+        let now_secs = 2_000_000i64;
+        let now = format_rfc3339(now_secs);
+        let deps = vec![
+            dep("4", now_secs - 60, None),                 // scheduled past → dropped
+            dep("6", now_secs - 120, Some(now_secs - 30)), // predicted past → dropped
+            dep("8", now_secs + 60, None),                 // scheduled future → kept
+            dep("2", now_secs + 120, Some(now_secs + 30)), // predicted future → kept
+        ];
+        let section = build_transit_section(
+            now.clone(),
+            Status::Fresh,
+            Some(deps),
+            fallback_section(),
+        );
+        let routes: Vec<&str> = section.departures.iter().map(|d| d.route.as_str()).collect();
+        assert_eq!(routes, vec!["8", "2"], "past dropped, future kept: {routes:?}");
+        assert_eq!(section.updated_at, now);
+    }
+
+    /// When the request-time `now` is unparseable, all departures are kept
+    /// (defensive: never drop data because of a timestamp we cannot read).
+    #[test]
+    fn build_transit_section_unparseable_now_keeps_all() {
+        let deps = vec![
+            dep("4", 100, None),
+            dep("6", 200, None),
+        ];
+        let section = build_transit_section(
+            "not-a-timestamp".into(),
+            Status::Stale,
+            Some(deps),
+            fallback_section(),
+        );
+        assert_eq!(section.departures.len(), 2, "unparseable now keeps all: {section:?}");
     }
 
     // --- Cache / refresh-interval behaviour (mock server) -------------------

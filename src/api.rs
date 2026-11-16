@@ -90,8 +90,25 @@ pub struct TransitSection {
     pub departures: Vec<Departure>,
 }
 
+/// Vehicle mode from provider route metadata; absent legacy data stays neutral.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitMode {
+    Tram,
+    Bus,
+    Trolleybus,
+    Metro,
+    Hev,
+    Night,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Departure {
+    #[serde(default)]
+    pub mode: TransitMode,
     pub stop_id: String,
     pub route: String,
     pub destination: String,
@@ -213,6 +230,7 @@ fn mock_dashboard(cfg: &Config) -> Dashboard {
             status: Status::Fresh,
             departures: vec![
                 Departure {
+                    mode: TransitMode::Unknown,
                     stop_id: "BKK_MOCK_TRAM_4".into(),
                     route: "4".into(),
                     destination: "Kálvin tér".into(),
@@ -223,6 +241,7 @@ fn mock_dashboard(cfg: &Config) -> Dashboard {
                     platform: Some("2".into()),
                 },
                 Departure {
+                    mode: TransitMode::Unknown,
                     stop_id: "BKK_MOCK_S8".into(),
                     route: "S8".into(),
                     destination: "Keleti pályaudvar".into(),
@@ -233,6 +252,7 @@ fn mock_dashboard(cfg: &Config) -> Dashboard {
                     platform: Some("3".into()),
                 },
                 Departure {
+                    mode: TransitMode::Unknown,
                     stop_id: "BKK_MOCK_33".into(),
                     route: "33".into(),
                     destination: "Fővám tér".into(),

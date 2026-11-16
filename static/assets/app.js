@@ -526,6 +526,23 @@ function renderEvents(section) {
  * Transit
  * ------------------------------------------------------------------ */
 
+const transitModes = {
+  tram: "Tram", bus: "Bus", trolleybus: "Trolleybus",
+  metro: "Metro", hev: "HÉV", night: "Night service", unknown: "Unknown mode",
+};
+
+function departureBadge(departure, compact = false) {
+  const mode = Object.hasOwn(transitModes, departure.mode) ? departure.mode : "unknown";
+  const badge = el("span", `route-badge mode-${mode}${compact ? " route-badge-small" : ""}`);
+  badge.setAttribute("aria-label", `${transitModes[mode]}, route ${departure.route}`);
+  badge.title = `${transitModes[mode]}, route ${departure.route}`;
+  const icon = el("span", "mode-icon");
+  icon.setAttribute("aria-hidden", "true");
+  badge.appendChild(icon);
+  badge.appendChild(el("span", null, departure.route));
+  return badge;
+}
+
 function renderTransit(section) {
   const heroHost = $("transit-hero");
   const secHost = $("transit-secondary");
@@ -536,7 +553,7 @@ function renderTransit(section) {
   const now = Date.now();
   const deps = section.departures
     .map((d) => ({ d, t: parseInstant(d.predicted_time ?? d.scheduled_time) }))
-    .filter((x) => x.t != null)
+    .filter((x) => x.t != null && x.t >= now)
     .sort((a, b) => a.t - b.t);
 
   if (deps.length === 0) return;
@@ -544,7 +561,7 @@ function renderTransit(section) {
   const [hero, ...rest] = deps;
   const hd = hero.d;
   const heroLeft = el("div", "left");
-  heroLeft.appendChild(el("span", "route-badge", hd.route));
+  heroLeft.appendChild(departureBadge(hd));
   const info = el("div");
   info.appendChild(el("span", "dest", hd.destination));
   const meta = el("div", "meta");
@@ -557,11 +574,13 @@ function renderTransit(section) {
   meta.appendChild(el("span", "dot", "•"));
   const delay = hd.delay_seconds;
   const status =
-    delay === 0
-      ? "ON TIME"
-      : delay > 0
-        ? `+${Math.round(delay / 60)}M DELAY`
-        : `${Math.round(delay / 60)}M EARLY`;
+    !hd.realtime
+      ? "SCHEDULED"
+      : delay === 0
+        ? "ON TIME"
+        : delay > 0
+          ? `+${Math.round(delay / 60)}M DELAY`
+          : `${Math.round(delay / 60)}M EARLY`;
   meta.appendChild(el("span", "status", status));
   info.appendChild(meta);
   heroLeft.appendChild(info);
@@ -577,8 +596,8 @@ function renderTransit(section) {
     const d = r.d;
     const item = el("div", "transit-item");
     const left = el("div");
-    const row = el("div");
-    row.appendChild(el("span", "route", d.route));
+    const row = el("div", "departure-row");
+    row.appendChild(departureBadge(d, true));
     row.appendChild(el("span", "dest", d.destination));
     left.appendChild(row);
     if (d.platform) left.appendChild(el("span", "platform", `GLEIS ${d.platform}`));

@@ -153,6 +153,7 @@ mod tests {
                 description: None,
             }]),
             transit: Some(vec![Departure {
+                mode: crate::api::TransitMode::Bus,
                 stop_id: "BKK:9210001:1".into(),
                 route: "4".into(),
                 destination: "Kálvin tér".into(),
@@ -163,6 +164,22 @@ mod tests {
                 platform: None,
             }]),
         }
+    }
+
+    #[test]
+    fn legacy_transit_snapshot_loads_with_neutral_mode() {
+        let dir = temp_dir();
+        let path = dir.join("legacy.json");
+        let mut json = serde_json::to_value(sample_snapshot()).unwrap();
+        json["transit"][0].as_object_mut().unwrap().remove("mode");
+        fs::write(&path, json.to_string()).unwrap();
+        let snapshot = load(&path).expect("old snapshot remains loadable");
+        let dep = &snapshot.transit.as_ref().unwrap()[0];
+        assert_eq!(dep.mode, crate::api::TransitMode::Unknown);
+        assert_eq!(dep.route, "4");
+        save(&path, &snapshot).unwrap();
+        assert_eq!(load(&path).unwrap().transit, snapshot.transit);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Save then load round-trips the full snapshot (acceptance criterion:
