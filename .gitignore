@@ -1,4 +1,6 @@
 config/mirror.toml
+deploy/mirror.local.env
+.env
 target
 .agent
 docs
