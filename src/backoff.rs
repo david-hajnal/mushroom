@@ -171,7 +171,9 @@ impl RetryState {
     /// honoring an optional `Retry-After` hint.
     pub fn record_failure(&mut self, retry_after: Option<Duration>) {
         let delay = self.backoff.next_delay(retry_after);
-        self.next_retry_at = Some(Instant::now() + delay);
+        // Do not let a malformed, unrepresentable Retry-After panic the poller.
+        let now = Instant::now();
+        self.next_retry_at = Some(now.checked_add(delay).unwrap_or(now + self.backoff.max));
     }
 
     /// Record a success: reset the backoff and clear the cooldown.
@@ -192,7 +194,11 @@ impl RetryState {
 
 impl Default for RetryState {
     fn default() -> Self {
-        Self::new(DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_MAX, DEFAULT_BACKOFF_JITTER)
+        Self::new(
+            DEFAULT_BACKOFF_BASE,
+            DEFAULT_BACKOFF_MAX,
+            DEFAULT_BACKOFF_JITTER,
+        )
     }
 }
 
@@ -315,13 +321,21 @@ mod tests {
     /// seed — i.e. the PRNG is doing something.
     #[test]
     fn jitter_produces_variation() {
-        let mut b = Backoff::with_seed(Duration::from_secs(100), Duration::from_secs(10_000), 0.5, 7);
+        let mut b = Backoff::with_seed(
+            Duration::from_secs(100),
+            Duration::from_secs(10_000),
+            0.5,
+            7,
+        );
         let mut seen = std::collections::HashSet::new();
         for _ in 0..50 {
             seen.insert(b.next_delay(None).as_nanos());
             b.reset();
         }
-        assert!(seen.len() > 1, "jitter should produce varying delays, got {seen:?}");
+        assert!(
+            seen.len() > 1,
+            "jitter should produce varying delays, got {seen:?}"
+        );
     }
 
     /// A `Retry-After` hint longer than the jittered backoff wins (acceptance
@@ -338,7 +352,10 @@ mod tests {
     fn retry_after_shorter_than_backoff_is_ignored() {
         let mut b = Backoff::new(Duration::from_secs(10), Duration::from_secs(100), 0.0);
         // base = 10 s, so the first delay is 10 s; a 1 s Retry-After is ignored.
-        assert_eq!(b.next_delay(Some(Duration::from_secs(1))), Duration::from_secs(10));
+        assert_eq!(
+            b.next_delay(Some(Duration::from_secs(1))),
+            Duration::from_secs(10)
+        );
     }
 
     /// `Retry-After` is honored even with jitter: the result is always at least
@@ -393,7 +410,10 @@ mod tests {
     fn parse_retry_after_invalid_is_none() {
         let past = chrono::Utc::now() - chrono::Duration::hours(1);
         let header = past.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
-        assert!(parse_retry_after(&header).is_none(), "past date must be None");
+        assert!(
+            parse_retry_after(&header).is_none(),
+            "past date must be None"
+        );
         assert!(parse_retry_after("not-a-date").is_none());
         assert!(parse_retry_after("").is_none());
         assert!(parse_retry_after("-5").is_none());

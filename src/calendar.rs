@@ -930,14 +930,23 @@ impl std::fmt::Debug for CalDavClient {
 /// `reqwest` requires absolute URLs, so every such reference must be joined
 /// against the URL it was returned from before it is used in a request.
 fn resolve_url(base: &str, maybe_relative: &str) -> Result<String, String> {
-    // Already absolute (has a scheme) — use as-is.
-    if let Ok(u) = reqwest::Url::parse(maybe_relative) {
-        return Ok(u.to_string());
-    }
     let base = reqwest::Url::parse(base).map_err(|e| format!("invalid CalDAV base URL: {e}"))?;
     let joined = base
         .join(maybe_relative)
         .map_err(|e| format!("cannot resolve CalDAV reference: {e}"))?;
+    // iCloud discovery may move to a different CalDAV shard. Never send
+    // Basic credentials outside iCloud or downgrade an HTTPS connection.
+    let icloud = |url: &reqwest::Url| {
+        url.host_str()
+            .is_some_and(|host| host.ends_with(".icloud.com") || host == "icloud.com")
+    };
+    if (base.scheme() == "https" && joined.scheme() != "https")
+        || (icloud(&base) && !icloud(&joined))
+        || !joined.username().is_empty()
+        || joined.password().is_some()
+    {
+        return Err("untrusted CalDAV discovery target".into());
+    }
     Ok(joined.to_string())
 }
 
@@ -1210,8 +1219,7 @@ impl CalDavClient {
         if !status.is_success() {
             return Err(self.failure("REPORT", calendar_url, resp).await);
         }
-        let xml = resp
-            .text()
+        let xml = crate::bounded_text(resp)
             .await
             .map_err(|_| "read REPORT body failed".to_string())?;
         if !xml_document(&xml).is_some_and(|root| root.is(DAV, "multistatus")) {
@@ -1240,7 +1248,7 @@ impl CalDavClient {
         if !status.is_success() {
             return Err(self.failure("PROPFIND", url, resp).await);
         }
-        resp.text()
+        crate::bounded_text(resp)
             .await
             .map_err(|_| "read PROPFIND body failed".to_string())
     }
@@ -1473,9 +1481,12 @@ async fn fetch_calendar_with_names(
             .await
             .map_err(FetchError::Other)?;
         for data in datas {
+            if events.len() >= 2048 {
+                break;
+            }
             let parsed = expand_calendar(&data, url, range_start, range_end)
                 .map_err(|e| FetchError::Parse(format!("calendar {name}: {e}")))?;
-            events.extend(parsed);
+            events.extend(parsed.into_iter().take(2048 - events.len()));
         }
     }
 
@@ -1491,7 +1502,7 @@ async fn fetch_calendar_with_names(
 /// A last-known-good reading with the instant it was fetched.
 #[derive(Debug, Clone)]
 struct Snapshot<T> {
-    fetched_at: Instant,
+    fetched_at: Option<Instant>,
     value: T,
 }
 
@@ -1547,13 +1558,10 @@ impl CalendarCache {
     }
 
     /// Seed the events snapshot from a persisted last-good value (Slice 6
-    /// restart recovery). The snapshot is stamped with the current instant so
-    /// it is immediately eligible to be served (as `Stale` if a refetch is
-    /// attempted and fails, or `Fresh` if the refresh interval has not yet
-    /// elapsed).
+    /// restart recovery). Restored snapshots stay stale until refreshed.
     pub async fn seed(&self, value: Vec<Event>) {
         *self.events.write().await = Some(Snapshot {
-            fetched_at: Instant::now(),
+            fetched_at: None,
             value,
         });
     }
@@ -1584,7 +1592,9 @@ impl CalendarCache {
         if let Some(snap) = self.events.read().await.as_ref() {
             // Legacy snapshots contain events without calendar names. Discover
             // those names immediately rather than waiting a full refresh interval.
-            if snap.fetched_at.elapsed() < interval && !self.calendars.read().await.is_empty() {
+            if snap.fetched_at.is_some_and(|at| at.elapsed() < interval)
+                && !self.calendars.read().await.is_empty()
+            {
                 return Resolved::Fresh(snap.value.clone());
             }
         }
@@ -1600,7 +1610,7 @@ impl CalendarCache {
                 *self.calendars.write().await = calendars;
                 self.retry.write().await.record_success();
                 *self.events.write().await = Some(Snapshot {
-                    fetched_at: Instant::now(),
+                    fetched_at: Some(Instant::now()),
                     value: events.clone(),
                 });
                 Resolved::Fresh(events)
@@ -1628,10 +1638,10 @@ impl CalendarCache {
 /// generic so it can be logged safely (Slice 6 secret redaction).
 fn describe_fetch_error(err: &FetchError) -> String {
     match err {
-        FetchError::Network(e) => format!("network: {e}"),
+        FetchError::Network(_) => "network error".into(),
         FetchError::Http { status, .. } => format!("non-2xx status: {status}"),
-        FetchError::Parse(msg) => format!("parse: {msg}"),
-        FetchError::Other(msg) => msg.clone(),
+        FetchError::Parse(_) => "invalid calendar".into(),
+        FetchError::Other(_) => "check credentials, calendar selection and connectivity".into(),
     }
 }
 
@@ -1696,8 +1706,10 @@ mod tests {
                 })
                 .collect();
             filter_display_events(&mut events, now, days);
-            assert_eq!(events.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
-                vec!["0", &(hours - 1).to_string()]);
+            assert_eq!(
+                events.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+                vec!["0", &(hours - 1).to_string()]
+            );
         }
     }
 
@@ -2111,6 +2123,7 @@ mod tests {
     fn test_cfg(base: &str) -> CalendarConfig {
         CalendarConfig {
             enabled: true,
+            show_details: true,
             url: base.to_string(),
             username: "john@example.com".into(),
             calendar_names: vec!["Personal".into()],
@@ -2381,7 +2394,10 @@ mod tests {
         assert!(matches!(r2, Resolved::Fresh(_)));
         assert_eq!(
             cache.calendars().await,
-            vec![(format!("{base}/calendars/john/Personal/"), "Personal".into())]
+            vec![(
+                format!("{base}/calendars/john/Personal/"),
+                "Personal".into()
+            )]
         );
         let calls = seen.lock().unwrap();
         let reports = calls.iter().filter(|(m, _)| m == "REPORT").count();
@@ -2405,7 +2421,10 @@ mod tests {
         ));
         assert_eq!(
             cache.calendars().await,
-            vec![(format!("{base}/calendars/john/Personal/"), "Personal".into())]
+            vec![(
+                format!("{base}/calendars/john/Personal/"),
+                "Personal".into()
+            )]
         );
     }
 
@@ -3098,6 +3117,14 @@ news_refresh_secs = 900
                 Some("../principal/".to_string())
             );
         }
+    }
+
+    #[test]
+    fn icloud_credentials_stay_on_https_icloud_hosts() {
+        let base = "https://caldav.icloud.com/";
+        assert!(resolve_url(base, "https://p01-caldav.icloud.com/home/").is_ok());
+        assert!(resolve_url(base, "http://caldav.icloud.com/home/").is_err());
+        assert!(resolve_url(base, "//icloud.com.example.test/").is_err());
     }
 
     #[test]

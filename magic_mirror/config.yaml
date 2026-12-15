@@ -1,0 +1,126 @@
+name: Magic Mirror
+description: Read-only household dashboard with weather, indoor climate, calendars, transit and news
+version: "0.1.0"
+slug: magic_mirror
+image: ghcr.io/david-hajnal/mushroom
+url: https://github.com/david-hajnal/mushroom
+arch: [aarch64, amd64]
+startup: application
+boot: auto
+ingress: true
+ingress_port: 8099
+panel_title: Magic Mirror
+panel_icon: mdi:monitor-dashboard
+homeassistant_api: true
+watchdog: "http://[HOST]:[PORT:8099]/api/v1/health"
+environment:
+  MIRROR_MODE: app
+options:
+  timeout_secs: 5
+  snapshot_secs: 120
+  article_limit: 12
+  open_meteo: true
+  weather:
+    lat: 47.4979
+    lon: 19.0402
+    weather_refresh_secs: 900
+    aqi_refresh_secs: 3600
+  home_assistant:
+    enabled: false
+    refresh_secs: 60
+    stale_secs: 1800
+    history_hours: 24
+    living_temperature: sensor.example_living_temperature
+    living_humidity: sensor.example_living_humidity
+    co2: sensor.example_co2
+    air_quality: sensor.example_air_quality
+    second_room_temperature: sensor.example_second_room_temperature
+    second_room_humidity: sensor.example_second_room_humidity
+    energy_enabled: false
+    power: sensor.example_power
+    energy: sensor.example_energy
+    weather_enabled: false
+    weather: weather.home
+  display:
+    timezone: Europe/Budapest
+    periods:
+      - name: morning
+        start: "07:00"
+        sections: [weather, climate, history, calendar, transit]
+      - name: daytime
+        start: "09:00"
+        sections: [weather, climate, calendar, transit, news, energy]
+      - name: evening
+        start: "18:00"
+        sections: [weather, climate, history, calendar, forecast, energy]
+      - name: night
+        start: "20:00"
+        sections: [weather, climate]
+  calendar:
+    enabled: false
+    calendar_names: []
+    show_details: false
+    refresh_secs: 300
+    lookahead_days: 7
+  transit:
+    enabled: false
+    stops: []
+    routes: []
+    walking_minutes: 30
+    refresh_secs: 30
+  news:
+    feeds: []
+    news_refresh_secs: 900
+schema:
+  timeout_secs: int(1,60)
+  snapshot_secs: int(10,3600)
+  article_limit: int(1,100)
+  open_meteo: bool
+  weather:
+    lat: float(-90,90)
+    lon: float(-180,180)
+    weather_refresh_secs: int(1,)
+    aqi_refresh_secs: int(1,)
+  home_assistant:
+    enabled: bool
+    refresh_secs: int(10,3600)
+    stale_secs: int(60,604800)
+    history_hours: int(0,48)
+    living_temperature: str
+    living_humidity: str
+    co2: str
+    air_quality: str
+    second_room_temperature: str
+    second_room_humidity: str
+    energy_enabled: bool
+    power: str
+    energy: str
+    weather_enabled: bool
+    weather: str
+  display:
+    timezone: str
+    periods:
+      - name: list(morning|daytime|evening|night)
+        start: str
+        sections:
+          - list(weather|climate|history|calendar|transit|news|forecast|energy)
+  calendar:
+    enabled: bool
+    username: str?
+    calendar_names: [str]
+    show_details: bool
+    refresh_secs: int(1,)
+    lookahead_days: int(1,90)
+  caldav_password: password?
+  transit:
+    enabled: bool
+    stops: [str]
+    routes: [str]
+    walking_minutes: int(1,180)
+    refresh_secs: int(1,)
+  bkk_key: password?
+  news:
+    feeds:
+      - url: url
+        name: str?
+    news_refresh_secs: int(1,)

@@ -85,20 +85,14 @@ fn fnv1a(bytes: &[u8]) -> u32 {
 fn apply_field(item: &mut FeedItem, field: &str, value: String) {
     match field {
         "title" => item.title = value,
-        "link" => {
-            if item.link.is_empty() {
-                item.link = value;
-            }
+        "link" if item.link.is_empty() => {
+            item.link = value;
         }
-        "guid" => {
-            if item.guid.is_empty() {
-                item.guid = value;
-            }
+        "guid" if item.guid.is_empty() => {
+            item.guid = value;
         }
-        "pub_date" => {
-            if item.pub_date.is_empty() {
-                item.pub_date = value;
-            }
+        "pub_date" if item.pub_date.is_empty() => {
+            item.pub_date = value;
         }
         _ => {}
     }
@@ -229,15 +223,8 @@ fn source_label(feed: &FeedConfig) -> String {
 /// Extract the host from a URL string (no external dependency). Returns the
 /// input unchanged if it has no recognizable host.
 fn host_of(url: &str) -> String {
-    let without_scheme = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(url);
-    without_scheme
-        .split('/')
-        .next()
-        .unwrap_or(url)
-        .to_string()
+    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    without_scheme.split('/').next().unwrap_or(url).to_string()
 }
 
 /// Fetch and parse a single feed. Returns the parsed headlines on success.
@@ -262,14 +249,13 @@ async fn fetch_feed(
             retry_after: retry_after_from_response(&resp),
         });
     }
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| FetchError::Other(format!("read body failed: {e}")))?;
-    parse_feed(&body, &source).map_err(FetchError::Parse)
+    let body = crate::bounded_text(resp).await?;
+    let mut items = parse_feed(&body, &source).map_err(FetchError::Parse)?;
+    items.truncate(100);
+    Ok(items)
 }
 
-/// Fetch all configured feeds concurrently, isolating each feed's failures.
+/// Fetch configured feeds in order, isolating each feed's failures.
 ///
 /// Returns `Ok((items, status))` when at least one feed succeeded:
 /// - `Status::Fresh` when every feed succeeded,
@@ -306,11 +292,7 @@ async fn fetch_all_feeds(
                         _ => ra,
                     });
                 }
-                eprintln!(
-                    "magic-mirror: news feed {:?} failed: {}",
-                    feed.url,
-                    describe_fetch_error(&err)
-                );
+                eprintln!("provider=news error={}", describe_fetch_error(&err));
                 results.push(None);
             }
         }
@@ -325,12 +307,11 @@ async fn fetch_all_feeds(
 
     // Aggregate in configured feed order, then dedup by id.
     let mut items: Vec<Headline> = Vec::new();
-    for result in results {
-        if let Some(mut feed_items) = result {
-            items.append(&mut feed_items);
-        }
+    for mut feed_items in results.into_iter().flatten() {
+        items.append(&mut feed_items);
     }
-    let items = dedup_headlines(items);
+    let mut items = dedup_headlines(items);
+    items.truncate(100);
 
     let status = if failures == 0 {
         Status::Fresh
@@ -345,10 +326,10 @@ async fn fetch_all_feeds(
 /// can be reused safely).
 fn describe_fetch_error(err: &FetchError) -> String {
     match err {
-        FetchError::Network(e) => format!("network: {e}"),
+        FetchError::Network(_) => "network error".into(),
         FetchError::Http { status, .. } => format!("non-2xx status: {status}"),
-        FetchError::Parse(msg) => format!("parse: {msg}"),
-        FetchError::Other(msg) => msg.clone(),
+        FetchError::Parse(_) => "invalid feed".into(),
+        FetchError::Other(_) => "feed unavailable".into(),
     }
 }
 
@@ -379,7 +360,7 @@ pub fn build_news_section(
 /// A last-known-good reading with the instant it was fetched.
 #[derive(Debug, Clone)]
 struct Snapshot<T> {
-    fetched_at: Instant,
+    fetched_at: Option<Instant>,
     value: T,
 }
 
@@ -428,18 +409,25 @@ impl NewsCache {
     }
 
     /// Seed the headlines snapshot from a persisted last-good value (Slice 6
-    /// restart recovery). The snapshot is stamped with the current instant so
-    /// it is immediately eligible to be served (as `Stale` if a refetch is
-    /// attempted and fails, or `Fresh` if the refresh interval has not yet
-    /// elapsed).
+    /// restart recovery). Restored snapshots stay stale until refreshed.
     pub async fn seed(&self, value: Vec<Headline>) {
-        *self.headlines.write().await =
-            Some(Snapshot { fetched_at: Instant::now(), value });
+        *self.headlines.write().await = Some(Snapshot {
+            fetched_at: None,
+            value,
+        });
     }
 
     /// The last-good headlines, if any (for persistence).
     pub async fn last_good(&self) -> Option<Vec<Headline>> {
-        self.headlines.read().await.as_ref().map(|s| s.value.clone())
+        self.headlines
+            .read()
+            .await
+            .as_ref()
+            .map(|s| s.value.clone())
+    }
+
+    pub async fn refreshed(&self) -> bool {
+        self.retry.read().await.attempts() == 0
     }
 
     /// Resolve the current headlines, honoring the news refresh interval.
@@ -460,7 +448,7 @@ impl NewsCache {
     ) -> Resolved<Vec<Headline>> {
         let interval = Duration::from_secs(cfg.news_refresh_secs);
         if let Some(snap) = self.headlines.read().await.as_ref() {
-            if snap.fetched_at.elapsed() < interval {
+            if snap.fetched_at.is_some_and(|at| at.elapsed() < interval) {
                 return Resolved::Fresh(snap.value.clone());
             }
         }
@@ -474,8 +462,10 @@ impl NewsCache {
         match fetch_all_feeds(client, &cfg.feeds).await {
             Ok((items, status)) => {
                 self.retry.write().await.record_success();
-                *self.headlines.write().await =
-                    Some(Snapshot { fetched_at: Instant::now(), value: items.clone() });
+                *self.headlines.write().await = Some(Snapshot {
+                    fetched_at: Some(Instant::now()),
+                    value: items.clone(),
+                });
                 match status {
                     Status::Fresh => Resolved::Fresh(items),
                     _ => Resolved::Stale(items),
@@ -518,11 +508,18 @@ mod tests {
         let deduped = dedup_headlines(all);
 
         // "Shared story" appears once (first occurrence wins); "Only in A" kept.
-        assert_eq!(deduped.len(), 2, "duplicate guid must collapse: {deduped:?}");
+        assert_eq!(
+            deduped.len(),
+            2,
+            "duplicate guid must collapse: {deduped:?}"
+        );
         assert!(deduped.iter().any(|h| h.id == "http://a.example/1"));
         assert!(deduped.iter().any(|h| h.id == "http://a.example/2"));
         assert_eq!(
-            deduped.iter().filter(|h| h.id == "http://a.example/1").count(),
+            deduped
+                .iter()
+                .filter(|h| h.id == "http://a.example/1")
+                .count(),
             1,
             "guid http://a.example/1 must appear exactly once"
         );
@@ -540,11 +537,20 @@ mod tests {
         let items = parse_feed(feed, "Feed").expect("parses");
         assert_eq!(items.len(), 2);
 
-        let dated = items.iter().find(|h| h.id == "g1").expect("dated item present");
+        let dated = items
+            .iter()
+            .find(|h| h.id == "g1")
+            .expect("dated item present");
         assert_eq!(dated.published_at, "Mon, 18 Oct 2026 12:00:00 GMT");
 
-        let undated = items.iter().find(|h| h.id == "g2").expect("undated item present");
-        assert_eq!(undated.published_at, "", "missing date must not be fabricated");
+        let undated = items
+            .iter()
+            .find(|h| h.id == "g2")
+            .expect("undated item present");
+        assert_eq!(
+            undated.published_at, "",
+            "missing date must not be fabricated"
+        );
     }
 
     /// A malformed item (no title, link, or guid) is skipped; well-formed
@@ -565,7 +571,10 @@ mod tests {
     #[test]
     fn malformed_xml_is_an_error() {
         let bad = "<rss><channel><item><title>unclosed";
-        assert!(parse_feed(bad, "Feed").is_err(), "malformed XML must be an error");
+        assert!(
+            parse_feed(bad, "Feed").is_err(),
+            "malformed XML must be an error"
+        );
     }
 
     /// Atom feeds parse: title, link href, id, and updated are captured.
@@ -587,11 +596,17 @@ mod tests {
 </feed>"#;
         let items = parse_feed(feed, "Atom Feed").expect("atom parses");
         assert_eq!(items.len(), 2);
-        let first = items.iter().find(|h| h.id == "atom:1").expect("atom:1 present");
+        let first = items
+            .iter()
+            .find(|h| h.id == "atom:1")
+            .expect("atom:1 present");
         assert_eq!(first.title, "Atom headline");
         assert_eq!(first.source, "Atom Feed");
         assert_eq!(first.published_at, "2026-10-18T12:00:00Z");
-        let second = items.iter().find(|h| h.id == "atom:2").expect("atom:2 present");
+        let second = items
+            .iter()
+            .find(|h| h.id == "atom:2")
+            .expect("atom:2 present");
         assert_eq!(second.published_at, "");
     }
 
@@ -609,7 +624,10 @@ mod tests {
 </channel></rss>"#;
         let items = parse_feed(feed, "Feed").expect("parses");
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].title, "CDATA headline", "CDATA title must not be dropped: {items:?}");
+        assert_eq!(
+            items[0].title, "CDATA headline",
+            "CDATA title must not be dropped: {items:?}"
+        );
     }
 
     /// An item with no guid/link falls back to a stable title-derived id.
@@ -621,7 +639,11 @@ mod tests {
 </channel></rss>"#;
         let items = parse_feed(feed, "Feed").expect("parses");
         assert_eq!(items.len(), 1);
-        assert!(items[0].id.starts_with("title:"), "id should be title-derived: {:?}", items[0].id);
+        assert!(
+            items[0].id.starts_with("title:"),
+            "id should be title-derived: {:?}",
+            items[0].id
+        );
     }
 
     // --- build_news_section -------------------------------------------------
@@ -674,7 +696,12 @@ mod tests {
             "/feed",
             get(move |_: ()| {
                 h.fetch_add(1, Ordering::SeqCst);
-                async move { ([(axum::http::header::CONTENT_TYPE, "application/rss+xml")], feed_xml.to_string()) }
+                async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                        feed_xml.to_string(),
+                    )
+                }
             }),
         );
 
@@ -683,7 +710,9 @@ mod tests {
             .expect("bind mock feed server");
         let addr = listener.local_addr().expect("local addr");
         tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("mock feed server ran");
+            axum::serve(listener, app)
+                .await
+                .expect("mock feed server ran");
         });
 
         (format!("http://{addr}"), hits)
@@ -749,17 +778,27 @@ mod tests {
                 "/healthy",
                 get(move |_: ()| {
                     hh.fetch_add(1, Ordering::SeqCst);
-                    async move { ([(axum::http::header::CONTENT_TYPE, "application/rss+xml")], healthy_xml.to_string()) }
+                    async move {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                            healthy_xml.to_string(),
+                        )
+                    }
                 }),
             )
-            .route("/broken", get(|_: ()| async move { axum::http::StatusCode::INTERNAL_SERVER_ERROR }));
+            .route(
+                "/broken",
+                get(|_: ()| async move { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind isolation server");
         let addr = listener.local_addr().expect("local addr");
         tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("isolation server ran");
+            axum::serve(listener, app)
+                .await
+                .expect("isolation server ran");
         });
 
         (format!("http://{addr}"), healthy_hits)
@@ -773,8 +812,14 @@ mod tests {
         let (base, healthy_hits) = start_isolation_server().await;
         let cfg = NewsConfig {
             feeds: vec![
-                FeedConfig { url: format!("{base}/broken"), name: "Broken".into() },
-                FeedConfig { url: format!("{base}/healthy"), name: "Healthy".into() },
+                FeedConfig {
+                    url: format!("{base}/broken"),
+                    name: "Broken".into(),
+                },
+                FeedConfig {
+                    url: format!("{base}/healthy"),
+                    name: "Healthy".into(),
+                },
             ],
             news_refresh_secs: 3600,
         };
@@ -786,7 +831,11 @@ mod tests {
 
         assert_eq!(status, Status::Stale, "partial success must be Stale");
         let items = items.expect("healthy feed must still deliver items");
-        assert_eq!(healthy_hits.load(Ordering::SeqCst), 1, "healthy feed must be fetched");
+        assert_eq!(
+            healthy_hits.load(Ordering::SeqCst),
+            1,
+            "healthy feed must be fetched"
+        );
         assert!(
             items.iter().any(|h| h.id == "healthy:1"),
             "healthy feed item must be present: {items:?}"
@@ -802,7 +851,10 @@ mod tests {
     async fn all_feeds_broken_is_unavailable() {
         let (base, _hits) = start_isolation_server().await;
         let cfg = NewsConfig {
-            feeds: vec![FeedConfig { url: format!("{base}/broken"), name: "Broken".into() }],
+            feeds: vec![FeedConfig {
+                url: format!("{base}/broken"),
+                name: "Broken".into(),
+            }],
             news_refresh_secs: 3600,
         };
         let cache = NewsCache::new();
@@ -821,7 +873,10 @@ mod tests {
     async fn last_good_retained_on_refetch_failure() {
         let (base, _hits) = start_isolation_server().await;
         let mut cfg = NewsConfig {
-            feeds: vec![FeedConfig { url: format!("{base}/healthy"), name: "Healthy".into() }],
+            feeds: vec![FeedConfig {
+                url: format!("{base}/healthy"),
+                name: "Healthy".into(),
+            }],
             news_refresh_secs: 3600,
         };
         let cache = NewsCache::new();
@@ -839,7 +894,10 @@ mod tests {
 
         assert_eq!(status, Status::Stale, "last-good must be served as Stale");
         let items = items.expect("last-good items must be retained");
-        assert!(items.iter().any(|h| h.id == "healthy:1"), "last-good item retained: {items:?}");
+        assert!(
+            items.iter().any(|h| h.id == "healthy:1"),
+            "last-good item retained: {items:?}"
+        );
     }
 
     // --- Slice 6: restart recovery + backoff cooldown -----------------------
@@ -864,7 +922,9 @@ mod tests {
             .expect("bind failing feed server");
         let addr = listener.local_addr().expect("local addr");
         tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("failing feed server ran");
+            axum::serve(listener, app)
+                .await
+                .expect("failing feed server ran");
         });
 
         (format!("http://{addr}"), hits)
@@ -894,9 +954,16 @@ mod tests {
         // The first refresh after restart fails; the seeded value is served as Stale.
         let resolved = cache.resolve(&client, &cfg).await;
         let (items, status) = resolved.into_parts();
-        assert_eq!(status, Status::Stale, "seeded last-good must be served as Stale");
+        assert_eq!(
+            status,
+            Status::Stale,
+            "seeded last-good must be served as Stale"
+        );
         let items = items.expect("seeded last-good must be retained");
-        assert!(items.iter().any(|h| h.id == "seeded:1"), "seeded item retained: {items:?}");
+        assert!(
+            items.iter().any(|h| h.id == "seeded:1"),
+            "seeded item retained: {items:?}"
+        );
     }
 
     /// Backoff cooldown: after a failure, the next resolve within the cooldown
@@ -914,11 +981,19 @@ mod tests {
         // First resolve: not in cooldown, attempts the (failing) fetch.
         let r1 = cache.resolve(&client, &cfg).await;
         assert!(matches!(r1, Resolved::Stale(_)));
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "first resolve must attempt the fetch");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "first resolve must attempt the fetch"
+        );
 
         // Second resolve: now in cooldown, must NOT hit the upstream.
         let r2 = cache.resolve(&client, &cfg).await;
         assert!(matches!(r2, Resolved::Stale(_)));
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "cooldown must skip the refetch");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "cooldown must skip the refetch"
+        );
     }
 }

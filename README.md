@@ -1,0 +1,56 @@
+# Magic Mirror
+
+A passive, read-only household dashboard for a portrait screen. One Axum process serves a black, high-contrast display with local fonts, a clock, weather and air quality, room sensors, a CO₂ chart, calendars, BKK departures and headlines. There is no frontend build or database.
+
+**[Install through Home Assistant](magic_mirror/DOCS.md)** using the Git repository URL `https://github.com/david-hajnal/mushroom`. Supervisor pulls the matching version of `ghcr.io/david-hajnal/mushroom` for aarch64 or amd64. Sensors are opt-in. See [release and promotion](RELEASE.md).
+
+## Standalone
+
+With Rust and Cargo installed, run from the project root.
+
+```sh
+cargo run --locked
+# In another terminal
+curl -fsS http://127.0.0.1:3000/api/v1/health
+```
+
+Open <http://127.0.0.1:3000/>. By default only Open-Meteo is enabled. For customization copy [the template](config/mirror.example.toml) to an unused path, remove the illustrative RSS feed, edit it and start the same binary.
+
+```sh
+cp -n config/mirror.example.toml config/mirror.toml
+MIRROR_CONFIG=config/mirror.toml cargo run --locked
+```
+
+Standalone precedence is environment, then `MIRROR_CONFIG` (default `config.toml`), then built-ins. An absent file uses defaults. Server overrides include `MIRROR_BIND`, `MIRROR_STATIC_DIR` and `MIRROR_SNAPSHOT_PATH`. Keep the unauthenticated listener on loopback. For optional Home Assistant access use a dedicated non-admin Core user, store its long-lived token in the service environment as `MIRROR_HA_TOKEN`, and set `MIRROR_HA_URL` to the trusted Core origin without `/api`. Setting the URL in the environment enables the provider. Prefer HTTPS with a trusted certificate. Never put tokens in TOML, browser storage or a URL.
+
+The same image runs standalone. This example publishes only to the local machine.
+
+```sh
+docker build -t magic-mirror:local .
+docker run --rm --init -p 127.0.0.1:3000:3000 \
+  -e MIRROR_BIND=0.0.0.0:3000 -e MIRROR_SNAPSHOT_PATH=/data/snapshot.json \
+  -v magic-mirror-data:/data magic-mirror:local
+```
+
+## Development
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
+node --test tests/frontend/*.cjs
+cargo build --release --locked
+docker build --platform linux/arm64 -t magic-mirror:ha-test .
+sh deploy/package-app.sh
+python3 deploy/validate-app.py
+```
+
+The optional `python3 tests/app_smoke.py` check uses PyYAML and a disposable internal Docker network on a local ARM64 engine with the image built above. It simulates the Supervisor and Core without contacting a real installation.
+
+Rust HTTP fixtures use loopback ports. Node is only needed for frontend tests. The typed config is shared by TOML and App options. `src/refresh.rs` polls providers independently of page views. `src/home.rs` uses only configured state and filtered history GETs. `chrono-tz` validates timezone names and the frontend uses browser Intl for local wall time. The server persists filtered data atomically at the configured interval and on SIGTERM or Ctrl-C.
+
+- `GET /api/v1/dashboard` preserves the four existing sections and adds provider statuses, last success times, forecast, periods and optional `home_assistant`. Use the individual forecast and AQI statuses before reading numeric weather fields. Missing numeric data uses placeholders for compatibility. Empty timestamps mean no known success.
+- `GET /api/v1/health` returns HTTP 200 with `status: ok` for liveness. Check `providers` for fresh, stale or unavailable data. Disabled providers are unavailable.
+- `GET /api/v1/calendars` returns pairs of opaque ID prefixes and display names. Browser visibility preferences may need to be reselected after migration from URL-based IDs.
+
+Weather and air quality from [Open-Meteo](https://open-meteo.com/) and [CAMS](https://atmosphere.copernicus.eu/). Transit data from [BKK Zrt.](https://opendata.bkk.hu/). Data attribution under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The display filters and reformats these sources.

@@ -18,7 +18,7 @@ const CLOCK_MS = 1_000;
 const RELATIVE_MS = 15_000;
 
 const DEFAULT_TZ = "Europe/Budapest";
-const DEFAULT_LOCALE = "hu-HU";
+const DEFAULT_LOCALE = "en-GB";
 
 let state = {
   tz: DEFAULT_TZ,
@@ -373,17 +373,23 @@ const CONDITION_ICON = {
 
 function renderWeather(section) {
   if (!section) return;
-  const temp = section.temperature_c;
+  const d = state.dashboard;
+  const local = d.home_assistant?.readings.weather;
+  const available = d.providers.forecast !== "unavailable";
+  const useLocal = local && (local.status === "fresh" || !available);
+  const temp = useLocal ? Number(local.value) : available ? section.temperature_c : null;
   $("wx-temp").textContent =
     Number.isFinite(temp) ? temp.toFixed(1) : "--";
+  $("wx-icon").hidden = !!useLocal || !available;
   const icon = CONDITION_ICON[section.condition_code] ?? "wx-unknown";
   $("wx-icon").src = `assets/icons/${icon}.svg`;
-  $("wx-condition").textContent =
-    CONDITION_TEXT[section.condition_code] ?? "—";
+  const condition = useLocal ? local.condition.replaceAll("-", " ") : CONDITION_TEXT[section.condition_code] ?? "—";
+  const stale = (useLocal ? local.status : d.providers.forecast) === "stale";
+  $("wx-condition").textContent = condition + (stale ? " · stale" : "");
   $("wx-pressure").textContent =
-    Number.isFinite(section.pressure_hpa) ? `${section.pressure_hpa} hPa` : "-- hPa";
+    available && Number.isFinite(section.pressure_hpa) ? `${section.pressure_hpa} hPa` : "-- hPa";
   $("wx-aqi").textContent =
-    Number.isFinite(section.european_aqi) ? `AQI ${section.european_aqi}` : "AQI --";
+    d.providers.aqi !== "unavailable" ? `AQI ${section.european_aqi}${d.providers.aqi === "stale" ? " · stale" : ""}` : "AQI --";
 }
 
 /* ------------------------------------------------------------------ *
@@ -481,7 +487,7 @@ function renderEvents(section) {
     }
   }
 
-  for (const ev of events) {
+  for (const ev of events.slice(0, 6)) {
     const u = urgency(ev, now);
     const isHero = ev.id === heroId;
     const classes = ["event"];
@@ -511,9 +517,7 @@ function renderEvents(section) {
     if (ev.location) top.appendChild(el("span", "event-location", ev.location));
     card.appendChild(top);
 
-    // Event descriptions are intentionally not rendered: they take up too
-    // much space and most events carry no useful body text. The API still
-    // exposes `description` (response shape stays stable).
+    // The API always redacts event descriptions.
     const body = el("div", "event-body");
     body.appendChild(el("span", "title", ev.title));
     card.appendChild(body);
@@ -569,8 +573,10 @@ function renderTransit(section) {
   meta.appendChild(
     el("span", "time", sched != null ? fmtClock(state.tz, new Date(sched)) : "--:--"),
   );
-  meta.appendChild(el("span", "dot", "•"));
-  if (hd.platform) meta.appendChild(el("span", null, `PLATFORM ${hd.platform}`));
+  if (hd.platform) {
+    meta.appendChild(el("span", "dot", "•"));
+    meta.appendChild(el("span", null, `PLATFORM ${hd.platform}`));
+  }
   meta.appendChild(el("span", "dot", "•"));
   const delay = hd.delay_seconds;
   const status =
@@ -600,7 +606,7 @@ function renderTransit(section) {
     row.appendChild(departureBadge(d, true));
     row.appendChild(el("span", "dest", d.destination));
     left.appendChild(row);
-    if (d.platform) left.appendChild(el("span", "platform", `GLEIS ${d.platform}`));
+    if (d.platform) left.appendChild(el("span", "platform", `PLATFORM ${d.platform}`));
     item.appendChild(left);
     const right = el("div", "right");
     const sched = parseInstant(d.scheduled_time);
@@ -667,14 +673,116 @@ function renderNews(section) {
  * Orchestration
  * ------------------------------------------------------------------ */
 
+function periodAt(periods, tz, now) {
+  const local = new Intl.DateTimeFormat("en-GB", {
+    timeZone: tz, hourCycle: "h23", hour: "2-digit", minute: "2-digit",
+  }).format(now);
+  const sorted = [...periods].sort((a, b) => a.start.localeCompare(b.start));
+  return sorted.filter((p) => p.start <= local).at(-1) ?? sorted.at(-1);
+}
+
+function co2Color(ppm) {
+  return ppm < 1000 ? "#70e5a0" : ppm < 1500 ? "#ffda52" : "#ff6666";
+}
+
+function drawHistory(home) {
+  const canvas = $("co2-chart");
+  const points = home.history;
+  const enough = points.length > 1;
+  $("history-axis").hidden = !enough;
+  canvas.hidden = !enough;
+  $("history-caption").textContent = enough
+    ? `Past ${home.history_hours}h${home.history_status === "stale" ? " · stale" : ""}`
+    : "History unavailable";
+  if (!enough) return;
+  const step = 5;
+  canvas.width = home.history_hours * 12 * step;
+  canvas.height = 120;
+  const ctx = canvas.getContext("2d");
+  const max = Math.max(1600, ...points.map((p) => p.ppm));
+  const end = Math.floor(Date.now() / 300000) * 300;
+  const axis = $("history-axis");
+  clear(axis);
+  for (const fraction of [0, 0.25, 0.5, 0.75, 1]) {
+    const t = end - (1 - fraction) * home.history_hours * 3600;
+    axis.appendChild(el("span", null, fmtClock(state.tz, new Date(t * 1000))));
+  }
+  // Position by UTC timestamp, keeping missing intervals empty even across DST.
+  for (const { time, ppm } of points) {
+    ctx.fillStyle = co2Color(ppm);
+    const height = canvas.height * ppm / max;
+    ctx.fillRect(canvas.width - (end - time) / 300 * step, canvas.height - height, step, height);
+  }
+  ctx.fillStyle = "#ffffff66";
+  for (const threshold of [1000, 1500]) {
+    ctx.fillRect(0, canvas.height * (1 - threshold / max), canvas.width, 1);
+  }
+}
+
+function renderIndoor(home, visible) {
+  const readings = home?.readings ?? {};
+  const measurement = (key, digits) => {
+    const r = readings[key];
+    if (!r) return "—";
+    const value = digits == null ? r.value : Number(r.value).toFixed(digits);
+    const space = r.unit && !["°C", "%"].includes(r.unit) ? " " : "";
+    return `${value}${space}${r.unit}${r.status === "stale" ? " · stale" : ""}`;
+  };
+  const rooms = $("rooms");
+  clear(rooms);
+  for (const [prefix, label] of [["living", "Living Room"], ["second_room", "Second room"]]) {
+    const room = el("div", "room");
+    room.append(el("span", "room-label", label),
+      el("strong", null, measurement(prefix + "_temperature", 1)),
+      el("strong", "humidity", measurement(prefix + "_humidity", 0)));
+    rooms.appendChild(room);
+  }
+  const climate = visible.has("climate");
+  const history = visible.has("history") && home?.history_hours > 0;
+  rooms.hidden = !climate;
+  $("air").hidden = !history && !climate;
+  $("co2").textContent = `CO₂  ${measurement("co2", 0)}`;
+  $("co2").style.color = readings.co2 ? co2Color(+readings.co2.value) : "";
+  $("air-quality").textContent = climate && readings.air_quality
+    ? `Air quality · ${measurement("air_quality")}` : "";
+  $("history-caption").hidden = !history;
+  $("co2-chart").hidden = !history;
+  $("history-axis").hidden = !history;
+  if (history) drawHistory(home);
+  const energy = visible.has("energy") && !!(readings.energy || readings.power);
+  $("energy").hidden = !energy;
+  $("energy").textContent = energy ? `Power ${measurement("power")}  ·  Energy ${measurement("energy")}  ·  Experimental` : "";
+  $("indoor").hidden = !home || !(history || climate || energy);
+}
+
+function renderPresentation(d) {
+  const period = periodAt(d.periods, state.tz, new Date());
+  document.body.dataset.period = period.name;
+  const visible = new Set(period.sections);
+  for (const name of ["calendar", "transit", "news"]) {
+    $(name).hidden = !visible.has(name) || d[name].status === "unavailable";
+    $(name).classList.toggle("stale", d[name].status === "stale");
+  }
+  $("calendar-menu").hidden = $("calendar").hidden;
+  $("weather-glance").hidden = !visible.has("weather") && !(visible.has("forecast") && d.forecast);
+  $("current-weather").hidden = !visible.has("weather");
+  $("forecast").hidden = !visible.has("forecast") || !d.forecast;
+  if (d.forecast) {
+    const f = d.forecast;
+    $("forecast").textContent = `${fmtDay(state.tz, new Date(f.date + "T12:00Z"))}  ${Math.round(f.low)}° / ${Math.round(f.high)}°`;
+  }
+  renderIndoor(d.home_assistant, visible);
+}
+
 function renderAll() {
   const d = state.dashboard;
   if (!d) return;
+  renderPresentation(d);
   renderWeather(d.weather);
   renderCalendar();
   renderCalendarOptions();
   renderTransit(d.transit);
-  renderNews(d.news);
+  if (!$("news").hidden) renderNews(d.news);
 }
 
 async function fetchDashboard() {
@@ -682,7 +790,7 @@ async function fetchDashboard() {
   pollController = new AbortController();
   const timeout = setTimeout(() => pollController.abort(), 8_000);
   try {
-    const res = await fetch("/api/v1/dashboard", {
+    const res = await fetch("./api/v1/dashboard", {
       signal: pollController.signal,
       headers: { Accept: "application/json" },
     });
@@ -693,11 +801,12 @@ async function fetchDashboard() {
     state.tz = data.timezone || state.tz;
     state.lastSuccess = Date.now();
     state.error = null;
+    $("connection").textContent = "";
     renderAll();
     renderClock();
     // Fetch after the dashboard has refreshed the calendar discovery cache.
     try {
-      const response = await fetch("/api/v1/calendars", {
+      const response = await fetch("./api/v1/calendars", {
         signal: pollController.signal,
         headers: { Accept: "application/json" },
       });
@@ -710,16 +819,18 @@ async function fetchDashboard() {
       if (!calendarChoices().length) $("calendar-options").textContent = "Calendars unavailable. Retrying…";
     }
   } catch (err) {
-    if (err.name === "AbortError") return;
+    $("connection").textContent = "Offline";
     state.error = String(err?.message ?? err);
   } finally {
     clearTimeout(timeout);
   }
 }
 
+let firstPoll = true;
 function poll() {
   fetchDashboard().finally(() => {
-    setTimeout(poll, POLL_MS);
+    setTimeout(poll, firstPoll ? 2500 : POLL_MS);
+    firstPoll = false;
   });
 }
 

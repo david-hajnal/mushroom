@@ -1,0 +1,5 @@
+# Magic Mirror
+
+A passive household dashboard with weather, two rooms, a CO₂ chart, calendars, transit and headlines. Open the App through Home Assistant Ingress. Supervisor pulls the versioned GHCR image for aarch64 or amd64. No host port or local compiler is needed.
+
+See [configuration and privacy](DOCS.md) before enabling sensors or personal calendars.

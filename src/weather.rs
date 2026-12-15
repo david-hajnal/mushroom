@@ -26,6 +26,7 @@ use crate::config::WeatherConfig;
 /// never panics and always yields a displayable string. This is the
 /// `weather_code_map_unknown_fallback` behaviour called out in the program
 /// design.
+#[cfg(test)]
 pub fn wmo_condition(code: i32) -> &'static str {
     match code {
         0 => "Clear sky",
@@ -63,20 +64,34 @@ pub struct ForecastCurrent {
     pub temperature_2m: f64,
     pub weather_code: i32,
     pub pressure_msl: f64,
+    #[serde(default)]
+    pub tomorrow: Option<ForecastDay>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ForecastResponse {
     current: ForecastCurrent,
+    daily: Option<Daily>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ForecastDay {
+    pub date: String,
+    pub low: f64,
+    pub high: f64,
+}
+
+#[derive(Deserialize, Debug)]
+struct Daily {
+    time: Vec<String>,
+    temperature_2m_min: Vec<Option<f64>>,
+    temperature_2m_max: Vec<Option<f64>>,
 }
 
 /// A subset of the Open-Meteo air-quality `current` block we consume.
-///
-/// Open-Meteo exposes `us_aqi` as its headline index; we surface it as the
-/// section's `european_aqi` field (the closest available single-number index).
 #[derive(Debug, Deserialize)]
 struct AirQualityCurrent {
-    us_aqi: i32,
+    european_aqi: i32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,25 +109,28 @@ pub async fn fetch_forecast(
     cfg: &WeatherConfig,
 ) -> Result<ForecastCurrent, FetchError> {
     let url = format!(
-        "{}?latitude={}&longitude={}&current=temperature_2m,weather_code,pressure_msl&timezone=auto",
+        "{}?latitude={}&longitude={}&current=temperature_2m,weather_code,pressure_msl&daily=temperature_2m_min,temperature_2m_max&forecast_days=2&timezone=auto",
         cfg.forecast_base_url, cfg.lat, cfg.lon
     );
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(FetchError::Network)?;
+    let resp = client.get(&url).send().await.map_err(FetchError::Network)?;
     if !resp.status().is_success() {
         return Err(FetchError::Http {
             status: resp.status(),
             retry_after: retry_after_from_response(&resp),
         });
     }
-    let body: ForecastResponse = resp
-        .json()
-        .await
-        .map_err(|e| FetchError::Parse(e.to_string()))?;
-    Ok(body.current)
+    let body: ForecastResponse =
+        serde_json::from_slice(&crate::bounded_body(resp, 128 * 1024).await?)
+            .map_err(|e| FetchError::Parse(e.to_string()))?;
+    let mut current = body.current;
+    current.tomorrow = body.daily.and_then(|d| {
+        Some(ForecastDay {
+            date: d.time.get(1)?.clone(),
+            low: (*d.temperature_2m_min.get(1)?)?,
+            high: (*d.temperature_2m_max.get(1)?)?,
+        })
+    });
+    Ok(current)
 }
 
 /// Fetch the current air-quality index for the configured location.
@@ -125,25 +143,20 @@ pub async fn fetch_air_quality(
     cfg: &WeatherConfig,
 ) -> Result<i32, FetchError> {
     let url = format!(
-        "{}?latitude={}&longitude={}&current=us_aqi&timezone=auto",
+        "{}?latitude={}&longitude={}&current=european_aqi&timezone=auto",
         cfg.air_quality_base_url, cfg.lat, cfg.lon
     );
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(FetchError::Network)?;
+    let resp = client.get(&url).send().await.map_err(FetchError::Network)?;
     if !resp.status().is_success() {
         return Err(FetchError::Http {
             status: resp.status(),
             retry_after: retry_after_from_response(&resp),
         });
     }
-    let body: AirQualityResponse = resp
-        .json()
-        .await
-        .map_err(|e| FetchError::Parse(e.to_string()))?;
-    Ok(body.current.us_aqi)
+    let body: AirQualityResponse =
+        serde_json::from_slice(&crate::bounded_body(resp, 128 * 1024).await?)
+            .map_err(|e| FetchError::Parse(e.to_string()))?;
+    Ok(body.current.european_aqi)
 }
 
 /// Fold a (possibly partial) set of live readings into the API's
@@ -151,7 +164,7 @@ pub async fn fetch_air_quality(
 ///
 /// `forecast` and `aqi` are independent: if one fetch failed we still surface
 /// the other, and the section `status` reflects the worst outcome. When both
-/// failed we fall back to the supplied mock values with `Status::Unavailable`
+/// failed we fall back to the supplied placeholders with `Status::Unavailable`
 /// so the endpoint never 500s and the frontend always has a well-shaped body.
 pub fn build_weather_section(
     now: String,
@@ -195,7 +208,7 @@ pub fn build_weather_section(
 /// A last-known-good reading with the instant it was fetched.
 #[derive(Debug, Clone)]
 struct Snapshot<T> {
-    fetched_at: Instant,
+    fetched_at: Option<Instant>,
     value: T,
 }
 
@@ -262,18 +275,20 @@ impl WeatherCache {
     }
 
     /// Seed the forecast snapshot from a persisted last-good value (Slice 6
-    /// restart recovery). The snapshot is stamped with the current instant so
-    /// it is immediately eligible to be served (as `Stale` if a refetch is
-    /// attempted and fails, or `Fresh` if the refresh interval has not yet
-    /// elapsed).
+    /// restart recovery). Restored snapshots stay stale until refreshed.
     pub async fn seed_forecast(&self, value: ForecastCurrent) {
-        *self.forecast.write().await =
-            Some(Snapshot { fetched_at: Instant::now(), value });
+        *self.forecast.write().await = Some(Snapshot {
+            fetched_at: None,
+            value,
+        });
     }
 
     /// Seed the air-quality snapshot from a persisted last-good value.
     pub async fn seed_aqi(&self, value: i32) {
-        *self.aqi.write().await = Some(Snapshot { fetched_at: Instant::now(), value });
+        *self.aqi.write().await = Some(Snapshot {
+            fetched_at: None,
+            value,
+        });
     }
 
     /// The last-good forecast value, if any (for persistence).
@@ -303,7 +318,7 @@ impl WeatherCache {
     ) -> Resolved<ForecastCurrent> {
         let interval = Duration::from_secs(cfg.weather_refresh_secs);
         if let Some(snap) = self.forecast.read().await.as_ref() {
-            if snap.fetched_at.elapsed() < interval {
+            if snap.fetched_at.is_some_and(|at| at.elapsed() < interval) {
                 return Resolved::Fresh(snap.value.clone());
             }
         }
@@ -317,8 +332,10 @@ impl WeatherCache {
         match fetch_forecast(client, cfg).await {
             Ok(value) => {
                 self.forecast_retry.write().await.record_success();
-                *self.forecast.write().await =
-                    Some(Snapshot { fetched_at: Instant::now(), value: value.clone() });
+                *self.forecast.write().await = Some(Snapshot {
+                    fetched_at: Some(Instant::now()),
+                    value: value.clone(),
+                });
                 Resolved::Fresh(value)
             }
             Err(err) => {
@@ -342,7 +359,7 @@ impl WeatherCache {
     ) -> Resolved<i32> {
         let interval = Duration::from_secs(cfg.aqi_refresh_secs);
         if let Some(snap) = self.aqi.read().await.as_ref() {
-            if snap.fetched_at.elapsed() < interval {
+            if snap.fetched_at.is_some_and(|at| at.elapsed() < interval) {
                 return Resolved::Fresh(snap.value);
             }
         }
@@ -356,12 +373,17 @@ impl WeatherCache {
         match fetch_air_quality(client, cfg).await {
             Ok(value) => {
                 self.aqi_retry.write().await.record_success();
-                *self.aqi.write().await =
-                    Some(Snapshot { fetched_at: Instant::now(), value });
+                *self.aqi.write().await = Some(Snapshot {
+                    fetched_at: Some(Instant::now()),
+                    value,
+                });
                 Resolved::Fresh(value)
             }
             Err(err) => {
-                self.aqi_retry.write().await.record_failure(err.retry_after());
+                self.aqi_retry
+                    .write()
+                    .await
+                    .record_failure(err.retry_after());
                 match self.aqi.read().await.as_ref() {
                     Some(snap) => Resolved::Stale(snap.value),
                     None => Resolved::Unavailable,
@@ -408,6 +430,7 @@ mod tests {
             temperature_2m: 12.5,
             weather_code: 61,
             pressure_msl: 1013.4,
+            tomorrow: None,
         };
         let fallback = mock_fallback();
         let section = build_weather_section("now".into(), Some(fc), Some(30), fallback);
@@ -425,6 +448,7 @@ mod tests {
             temperature_2m: 12.5,
             weather_code: 61,
             pressure_msl: 1013.4,
+            tomorrow: None,
         };
         let fallback = mock_fallback();
         let section = build_weather_section("now".into(), Some(fc), None, fallback);
@@ -495,9 +519,7 @@ mod tests {
                 "/air-quality",
                 get(move |_: ()| {
                     ah.fetch_add(1, Ordering::SeqCst);
-                    async move {
-                        Json(serde_json::json!({ "current": { "us_aqi": 42 } }))
-                    }
+                    async move { Json(serde_json::json!({ "current": { "european_aqi": 42 } })) }
                 }),
             );
 
@@ -537,7 +559,11 @@ mod tests {
 
         assert!(matches!(r1, Resolved::Fresh(_)));
         assert!(matches!(r2, Resolved::Fresh(_)));
-        assert_eq!(forecast_hits.load(Ordering::SeqCst), 1, "second call must be cached");
+        assert_eq!(
+            forecast_hits.load(Ordering::SeqCst),
+            1,
+            "second call must be cached"
+        );
     }
 
     /// An interval of zero forces a refetch every time (no caching).
@@ -551,7 +577,11 @@ mod tests {
         let _ = cache.resolve_aqi(&client, &cfg).await;
         let _ = cache.resolve_aqi(&client, &cfg).await;
 
-        assert_eq!(aqi_hits.load(Ordering::SeqCst), 2, "zero interval must refetch");
+        assert_eq!(
+            aqi_hits.load(Ordering::SeqCst),
+            2,
+            "zero interval must refetch"
+        );
     }
 
     /// The two intervals are independent: with a long weather interval and a
@@ -569,8 +599,16 @@ mod tests {
             let _ = cache.resolve_aqi(&client, &cfg).await;
         }
 
-        assert_eq!(forecast_hits.load(Ordering::SeqCst), 1, "forecast cached (1 h interval)");
-        assert_eq!(aqi_hits.load(Ordering::SeqCst), 2, "AQI refetched (0 interval)");
+        assert_eq!(
+            forecast_hits.load(Ordering::SeqCst),
+            1,
+            "forecast cached (1 h interval)"
+        );
+        assert_eq!(
+            aqi_hits.load(Ordering::SeqCst),
+            2,
+            "AQI refetched (0 interval)"
+        );
     }
 
     // --- Slice 6: restart recovery + backoff cooldown -----------------------
@@ -609,7 +647,9 @@ mod tests {
             .expect("bind failing server");
         let addr = listener.local_addr().expect("local addr");
         tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("failing server ran");
+            axum::serve(listener, app)
+                .await
+                .expect("failing server ran");
         });
 
         (format!("http://{addr}"), hits)
@@ -620,6 +660,7 @@ mod tests {
             temperature_2m: 12.5,
             weather_code: 61,
             pressure_msl: 1013.4,
+            tomorrow: None,
         }
     }
 
@@ -640,7 +681,11 @@ mod tests {
         // The first refresh after restart fails; the seeded value is served as Stale.
         let resolved = cache.resolve_forecast(&client, &cfg).await;
         let (value, status) = resolved.into_parts();
-        assert_eq!(status, Status::Stale, "seeded last-good must be served as Stale");
+        assert_eq!(
+            status,
+            Status::Stale,
+            "seeded last-good must be served as Stale"
+        );
         let value = value.expect("seeded last-good must be retained");
         assert_eq!(value.temperature_2m, 12.5);
     }
@@ -661,11 +706,19 @@ mod tests {
         // First resolve: not in cooldown, attempts the (failing) fetch.
         let r1 = cache.resolve_forecast(&client, &cfg).await;
         assert!(matches!(r1, Resolved::Stale(_)));
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "first resolve must attempt the fetch");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "first resolve must attempt the fetch"
+        );
 
         // Second resolve: now in cooldown, must NOT hit the upstream.
         let r2 = cache.resolve_forecast(&client, &cfg).await;
         assert!(matches!(r2, Resolved::Stale(_)));
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "cooldown must skip the refetch");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "cooldown must skip the refetch"
+        );
     }
 }
