@@ -2,7 +2,7 @@
 //!
 //! The mirror is an always-on dashboard: a restart (crash, deploy, power blip)
 //! should not blank the screen. We persist the last-known-good section data to
-//! disk after each successful fetch, and on startup we load it and seed the
+//! disk periodically and on shutdown, and on startup we load it and seed the
 //! in-memory caches so the first dashboard render already has data — before the
 //! first network refresh completes (acceptance criterion: "on restart the
 //! section is restored from last-good before the first refresh").
@@ -33,6 +33,11 @@ use crate::weather::ForecastCurrent;
 /// choose not to persist) is simply absent.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DashboardSnapshot {
+    pub calendar_scope: Option<u64>,
+    #[serde(default)]
+    pub updated: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub home: Option<crate::home::Snapshot>,
     /// When this snapshot was written (RFC 3339 UTC), for observability.
     pub saved_at: String,
     /// Weather: the last-good forecast and air-quality index.
@@ -60,8 +65,17 @@ pub struct WeatherData {
 /// A missing or malformed file is not an error: it yields `None` so the server
 /// still starts (defaults / first refresh apply).
 pub fn load(path: &Path) -> Option<DashboardSnapshot> {
-    let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            eprintln!("provider=snapshot error=read_failed");
+            return None;
+        }
+    };
+    serde_json::from_str(&text)
+        .map_err(|_| eprintln!("provider=snapshot error=invalid_json"))
+        .ok()
 }
 
 /// Save a snapshot to disk atomically (write temp → fsync → rename).
@@ -75,10 +89,16 @@ pub fn save(path: &Path, snap: &DashboardSnapshot) -> io::Result<()> {
         }
     }
     let tmp = temp_path(path);
-    let text = serde_json::to_string_pretty(snap)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let text = serde_json::to_string_pretty(snap).map_err(io::Error::other)?;
     {
-        let mut file = fs::File::create(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
         file.write_all(text.as_bytes())?;
         // fsync the file so the bytes are durable before the rename.
         file.sync_all()?;
@@ -99,7 +119,12 @@ fn temp_path(path: &Path) -> PathBuf {
         .map(|n| n.to_os_string())
         .unwrap_or_else(|| "snapshot.json".into());
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = format!("{}-{}-{}.tmp", std::process::id(), n, file_name.to_string_lossy());
+    let tmp = format!(
+        "{}-{}-{}.tmp",
+        std::process::id(),
+        n,
+        file_name.to_string_lossy()
+    );
     parent.join(tmp)
 }
 
@@ -128,11 +153,15 @@ mod tests {
     fn sample_snapshot() -> DashboardSnapshot {
         DashboardSnapshot {
             saved_at: "2026-10-18T12:00:00Z".to_string(),
+            updated: Default::default(),
+            home: None,
+            calendar_scope: None,
             weather: Some(WeatherData {
                 forecast: Some(ForecastCurrent {
                     temperature_2m: 12.5,
                     weather_code: 61,
                     pressure_msl: 1013.4,
+                    tomorrow: None,
                 }),
                 aqi: Some(30),
             }),
@@ -153,6 +182,7 @@ mod tests {
                 description: None,
             }]),
             transit: Some(vec![Departure {
+                mode: crate::api::TransitMode::Bus,
                 stop_id: "BKK:9210001:1".into(),
                 route: "4".into(),
                 destination: "Kálvin tér".into(),
@@ -163,6 +193,22 @@ mod tests {
                 platform: None,
             }]),
         }
+    }
+
+    #[test]
+    fn legacy_transit_snapshot_loads_with_neutral_mode() {
+        let dir = temp_dir();
+        let path = dir.join("legacy.json");
+        let mut json = serde_json::to_value(sample_snapshot()).unwrap();
+        json["transit"][0].as_object_mut().unwrap().remove("mode");
+        fs::write(&path, json.to_string()).unwrap();
+        let snapshot = load(&path).expect("old snapshot remains loadable");
+        let dep = &snapshot.transit.as_ref().unwrap()[0];
+        assert_eq!(dep.mode, crate::api::TransitMode::Unknown);
+        assert_eq!(dep.route, "4");
+        save(&path, &snapshot).unwrap();
+        assert_eq!(load(&path).unwrap().transit, snapshot.transit);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Save then load round-trips the full snapshot (acceptance criterion:
@@ -265,6 +311,9 @@ mod tests {
         let path = dir.join("snapshot.json");
         let snap = DashboardSnapshot {
             saved_at: "2026-10-18T12:00:00Z".to_string(),
+            updated: Default::default(),
+            home: None,
+            calendar_scope: None,
             ..Default::default()
         };
         save(&path, &snap).expect("save");

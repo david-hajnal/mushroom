@@ -1,17 +1,8 @@
 //! Configuration loading for the Magic Mirror server.
 //!
-//! Slice 1 keeps this deliberately small: a bind address, the display
-//! timezone/locale (used to stamp the dashboard JSON), and the static
-//! asset directory. Later slices extend this with provider settings.
-//!
-//! Precedence (highest wins):
-//!   1. Environment variables (`MIRROR_BIND`, `MIRROR_STATIC_DIR`)
-//!   2. Optional TOML file (`config.toml` in the working directory, or the
-//!      path named by `MIRROR_CONFIG`)
-//!   3. Built-in defaults
-//!
-//! Secrets are never read from the config file; they come from the
-//! environment in later slices.
+//! Standalone loads defaults, then TOML and finally environment overrides.
+//! App mode uses Supervisor options and pins its proxy, listener and paths.
+//! The Rust process receives credentials only from environment variables.
 
 use serde::Deserialize;
 
@@ -44,10 +35,153 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Standalone,
+    App,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Period {
+    pub name: String,
+    pub start: String,
+    pub sections: Vec<String>,
+}
+
+fn periods() -> Vec<Period> {
+    [
+        (
+            "morning",
+            "07:00",
+            "weather climate history calendar transit",
+        ),
+        (
+            "daytime",
+            "09:00",
+            "weather climate calendar transit news energy",
+        ),
+        (
+            "evening",
+            "18:00",
+            "weather climate history calendar forecast energy",
+        ),
+        ("night", "20:00", "weather climate"),
+    ]
+    .into_iter()
+    .map(|(name, start, sections)| Period {
+        name: name.into(),
+        start: start.into(),
+        sections: sections.split_whitespace().map(str::to_owned).collect(),
+    })
+    .collect()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct HomeConfig {
+    pub enabled: bool,
+    pub url: String,
+    #[serde(skip)]
+    pub token: Option<String>,
+    pub refresh_secs: u64,
+    pub stale_secs: i64,
+    pub history_hours: i64,
+    pub energy_enabled: bool,
+    pub weather_enabled: bool,
+    pub living_temperature: String,
+    pub living_humidity: String,
+    pub co2: String,
+    pub air_quality: String,
+    #[serde(alias = "homeros_temperature")]
+    pub second_room_temperature: String,
+    #[serde(alias = "homeros_humidity")]
+    pub second_room_humidity: String,
+    pub power: String,
+    pub energy: String,
+    pub weather: String,
+}
+
+impl Default for HomeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            token: None,
+            refresh_secs: 60,
+            stale_secs: 1800,
+            history_hours: 24,
+            energy_enabled: false,
+            weather_enabled: false,
+            living_temperature: "sensor.example_living_temperature".into(),
+            living_humidity: "sensor.example_living_humidity".into(),
+            co2: "sensor.example_co2".into(),
+            air_quality: "sensor.example_air_quality".into(),
+            second_room_temperature: "sensor.example_second_room_temperature".into(),
+            second_room_humidity: "sensor.example_second_room_humidity".into(),
+            power: "sensor.example_power".into(),
+            energy: "sensor.example_energy".into(),
+            weather: "weather.home".into(),
+        }
+    }
+}
+
+impl HomeConfig {
+    pub fn entities(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("living_temperature", &self.living_temperature),
+            ("living_humidity", &self.living_humidity),
+            ("co2", &self.co2),
+            ("air_quality", &self.air_quality),
+            ("second_room_temperature", &self.second_room_temperature),
+            ("second_room_humidity", &self.second_room_humidity),
+            ("power", &self.power),
+            ("energy", &self.energy),
+            ("weather", &self.weather),
+        ]
+        .into_iter()
+        .filter(|(key, id)| {
+            !id.is_empty()
+                && match *key {
+                    "power" | "energy" => self.energy_enabled,
+                    "weather" => self.weather_enabled,
+                    _ => true,
+                }
+        })
+        .map(|(key, id)| (key, id.as_str()))
+    }
+}
+
+fn valid_http(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.fragment().is_none()
+    })
+}
+
+fn env_number<T: std::str::FromStr>(key: &str, dest: &mut T) -> Result<(), ConfigError> {
+    if let Ok(value) = std::env::var(key) {
+        *dest = value
+            .parse()
+            .map_err(|_| ConfigError::new(format!("invalid numeric value for {key}")))?;
+    }
+    Ok(())
+}
+
 /// Top-level configuration.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(skip)]
+    pub mode: Mode,
+    pub home_assistant: HomeConfig,
+    pub timeout_secs: u64,
+    pub snapshot_secs: u64,
+    pub open_meteo: bool,
+    pub article_limit: usize,
     pub server: ServerConfig,
     pub display: DisplayConfig,
     /// Weather / air-quality provider settings (Open-Meteo).
@@ -77,6 +211,7 @@ pub struct ServerConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct DisplayConfig {
+    pub periods: Vec<Period>,
     /// IANA timezone used to stamp the dashboard payload, e.g. `Europe/Budapest`.
     pub timezone: String,
     /// BCP-47 locale for the frontend, e.g. `hu-HU`.
@@ -110,21 +245,13 @@ pub struct WeatherConfig {
 /// A single RSS/Atom feed to aggregate (Slice 3).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct FeedConfig {
     /// URL of the RSS/Atom feed.
     pub url: String,
     /// Human-readable source label shown in the frontend. If empty, the host
     /// of the feed URL is used as the source.
     pub name: String,
-}
-
-impl Default for FeedConfig {
-    fn default() -> Self {
-        Self {
-            url: String::new(),
-            name: String::new(),
-        }
-    }
 }
 
 /// News provider settings (Slice 3).
@@ -168,8 +295,9 @@ impl Default for NewsConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct CalendarConfig {
+    pub show_details: bool,
     /// Whether the calendar section is enabled. When disabled (the default),
-    /// the dashboard keeps its mock calendar section.
+    /// the dashboard returns an empty unavailable calendar.
     pub enabled: bool,
     /// CalDAV server base URL (discovery entry point), e.g.
     /// `https://caldav.icloud.com/`. Discovery follows server-provided
@@ -197,6 +325,7 @@ impl Default for CalendarConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            show_details: false,
             url: "https://caldav.icloud.com/".to_string(),
             username: String::new(),
             calendar_names: Vec::new(),
@@ -225,7 +354,7 @@ impl Default for CalendarConfig {
 #[serde(default)]
 pub struct TransitConfig {
     /// Whether the transit section is enabled. When disabled (the default),
-    /// the dashboard keeps its mock transit section.
+    /// the dashboard returns an empty unavailable transit section.
     pub enabled: bool,
     /// BKK FUTÁR stop IDs to show departures for (e.g.
     /// `BKK:9210001:1`). Empty = no stops configured (the section reports
@@ -267,6 +396,12 @@ impl Default for TransitConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            mode: Mode::default(),
+            home_assistant: HomeConfig::default(),
+            timeout_secs: 5,
+            snapshot_secs: 120,
+            open_meteo: true,
+            article_limit: 12,
             server: ServerConfig::default(),
             display: DisplayConfig::default(),
             weather: WeatherConfig::default(),
@@ -291,7 +426,8 @@ impl Default for DisplayConfig {
     fn default() -> Self {
         Self {
             timezone: "Europe/Budapest".to_string(),
-            locale: "hu-HU".to_string(),
+            locale: "en-GB".to_string(),
+            periods: periods(),
         }
     }
 }
@@ -305,100 +441,91 @@ impl Default for WeatherConfig {
             weather_refresh_secs: 900,
             aqi_refresh_secs: 3600,
             forecast_base_url: "https://api.open-meteo.com/v1/forecast".to_string(),
-            air_quality_base_url: "https://air-quality-api.open-meteo.com/v1/air-quality".to_string(),
+            air_quality_base_url: "https://air-quality-api.open-meteo.com/v1/air-quality"
+                .to_string(),
         }
     }
 }
 
 impl Config {
-    /// Load configuration from the environment and an optional TOML file.
-    ///
-    /// A *missing* config file is not an error: the built-in defaults apply
-    /// (the mirror is fully usable out of the box). A *present but malformed*
-    /// config file, or a config whose values are invalid, is an error: it is
-    /// returned as [`ConfigError`] so the caller can fail fast with an
-    /// actionable message (Slice 7 acceptance criterion: "invalid or missing
-    /// configuration fails fast with an actionable error").
+    fn app_options(text: &str) -> Result<Self, ConfigError> {
+        let mut cfg: Self = serde_json::from_str(text).map_err(|e| {
+            ConfigError::new(format!(
+                "invalid /data/options.json at line {}, column {} (check App configuration)",
+                e.line(),
+                e.column()
+            ))
+        })?;
+        cfg.mode = Mode::App;
+        cfg.server.bind = "0.0.0.0:8099".into();
+        cfg.snapshot_path = "/data/snapshot.json".into();
+        cfg.static_dir = "static".into();
+        cfg.home_assistant.url = "http://supervisor/core".into();
+        Ok(cfg)
+    }
+
     pub fn load() -> Result<Config, ConfigError> {
-        let path = std::env::var("MIRROR_CONFIG")
-            .unwrap_or_else(|_| "config.toml".to_string());
-        let mut cfg = Self::read_config_file(&path)?;
-
-        if let Ok(bind) = std::env::var("MIRROR_BIND") {
-            cfg.server.bind = bind;
-        }
-        if let Ok(dir) = std::env::var("MIRROR_STATIC_DIR") {
-            cfg.static_dir = dir;
-        }
-        if let Ok(path) = std::env::var("MIRROR_SNAPSHOT_PATH") {
-            cfg.snapshot_path = path;
-        }
-
-        // Weather / air-quality overrides (highest precedence).
-        if let Ok(v) = std::env::var("MIRROR_WEATHER_LAT") {
-            if let Ok(lat) = v.parse::<f64>() {
-                cfg.weather.lat = lat;
+        let path = std::env::var("MIRROR_CONFIG").unwrap_or_else(|_| "config.toml".to_string());
+        let mut cfg = match std::env::var("MIRROR_MODE").as_deref() {
+            Ok("app") => Self::app_options(
+                &std::fs::read_to_string("/data/options.json")
+                    .map_err(|_| ConfigError::new("App mode requires /data/options.json"))?,
+            )?,
+            Ok("standalone") | Err(_) => Self::read_config_file(&path)?,
+            _ => return Err(ConfigError::new("MIRROR_MODE must be app or standalone")),
+        };
+        if cfg.mode == Mode::App {
+            cfg.home_assistant.token = std::env::var("SUPERVISOR_TOKEN").ok();
+        } else {
+            if let Ok(v) = std::env::var("MIRROR_BIND") {
+                cfg.server.bind = v
             }
-        }
-        if let Ok(v) = std::env::var("MIRROR_WEATHER_LON") {
-            if let Ok(lon) = v.parse::<f64>() {
-                cfg.weather.lon = lon;
+            if let Ok(v) = std::env::var("MIRROR_STATIC_DIR") {
+                cfg.static_dir = v
             }
-        }
-        if let Ok(v) = std::env::var("MIRROR_WEATHER_REFRESH_SECS") {
-            if let Ok(secs) = v.parse::<u64>() {
-                cfg.weather.weather_refresh_secs = secs;
+            if let Ok(v) = std::env::var("MIRROR_SNAPSHOT_PATH") {
+                cfg.snapshot_path = v
             }
-        }
-        if let Ok(v) = std::env::var("MIRROR_AQI_REFRESH_SECS") {
-            if let Ok(secs) = v.parse::<u64>() {
-                cfg.weather.aqi_refresh_secs = secs;
+            if let Ok(v) = std::env::var("MIRROR_HA_URL") {
+                cfg.home_assistant.url = v;
+                cfg.home_assistant.enabled = true
             }
+            cfg.home_assistant.token = std::env::var("MIRROR_HA_TOKEN").ok();
         }
-
-        // News override (highest precedence).
-        if let Ok(v) = std::env::var("MIRROR_NEWS_REFRESH_SECS") {
-            if let Ok(secs) = v.parse::<u64>() {
-                cfg.news.news_refresh_secs = secs;
-            }
-        }
-
-        // Calendar overrides (highest precedence).
-        if let Ok(v) = std::env::var("MIRROR_CALENDAR_REFRESH_SECS") {
-            if let Ok(secs) = v.parse::<u64>() {
-                cfg.calendar.refresh_secs = secs;
-            }
-        }
-
-        if let Ok(v) = std::env::var("MIRROR_CALENDAR_LOOKAHEAD_DAYS") {
-            cfg.calendar.lookahead_days = v.parse::<u32>().map_err(|_| {
-                ConfigError::new("MIRROR_CALENDAR_LOOKAHEAD_DAYS must be a positive integer (days)")
-            })?;
-        }
-
-        // The CalDAV app-specific password is a secret: it is read ONLY from
-        // the environment, never from the config file (acceptance criterion:
-        // "the CalDAV app password is read only from the
-        // MIRROR_CALDAV_APP_PASSWORD environment variable").
-        if let Ok(v) = std::env::var("MIRROR_CALDAV_APP_PASSWORD") {
-            cfg.calendar.app_password = Some(v);
-        }
-
-        // Transit overrides (highest precedence).
-        if let Ok(v) = std::env::var("MIRROR_TRANSIT_REFRESH_SECS") {
-            if let Ok(secs) = v.parse::<u64>() {
-                cfg.transit.refresh_secs = secs;
-            }
-        }
-
-        // The BKK API key is a secret: it is read ONLY from the environment,
-        // never from the config file (acceptance criterion: "the BKK API key is
-        // read only from the MIRROR_BKK_API_KEY environment variable").
-        if let Ok(v) = std::env::var("MIRROR_BKK_API_KEY") {
-            cfg.transit.api_key = Some(v);
-        }
-
+        env_number("MIRROR_WEATHER_LAT", &mut cfg.weather.lat)?;
+        env_number("MIRROR_WEATHER_LON", &mut cfg.weather.lon)?;
+        env_number(
+            "MIRROR_WEATHER_REFRESH_SECS",
+            &mut cfg.weather.weather_refresh_secs,
+        )?;
+        env_number("MIRROR_AQI_REFRESH_SECS", &mut cfg.weather.aqi_refresh_secs)?;
+        env_number("MIRROR_NEWS_REFRESH_SECS", &mut cfg.news.news_refresh_secs)?;
+        env_number(
+            "MIRROR_CALENDAR_REFRESH_SECS",
+            &mut cfg.calendar.refresh_secs,
+        )?;
+        env_number(
+            "MIRROR_CALENDAR_LOOKAHEAD_DAYS",
+            &mut cfg.calendar.lookahead_days,
+        )?;
+        env_number("MIRROR_TRANSIT_REFRESH_SECS", &mut cfg.transit.refresh_secs)?;
+        cfg.calendar.app_password = std::env::var("MIRROR_CALDAV_APP_PASSWORD")
+            .ok()
+            .filter(|v| !v.is_empty());
+        cfg.transit.api_key = std::env::var("MIRROR_BKK_API_KEY")
+            .ok()
+            .filter(|v| !v.is_empty());
         cfg.validate()?;
+        if cfg.calendar.enabled && cfg.calendar.app_password.is_none() {
+            return Err(ConfigError::new(
+                "calendar requires MIRROR_CALDAV_APP_PASSWORD or the caldav_password App option",
+            ));
+        }
+        if cfg.transit.enabled && cfg.transit.api_key.is_none() {
+            return Err(ConfigError::new(
+                "transit requires MIRROR_BKK_API_KEY or the bkk_key App option",
+            ));
+        }
         Ok(cfg)
     }
 
@@ -414,10 +541,14 @@ impl Config {
             Ok(text) => match toml::from_str::<Config>(&text) {
                 Ok(parsed) => Ok(parsed),
                 Err(err) => Err(ConfigError::new(format!(
-                    "config file {path:?} is not valid TOML / does not match the schema: {err}. \
-                     Fix the file (see config/mirror.example.toml) or remove it to use defaults."
+                    "config file {path:?} is not valid TOML / does not match the schema near byte {}. \
+                     Fix the file (see config/mirror.example.toml) or remove it to use defaults.",
+                    err.span().map_or(0, |r| r.start)
                 ))),
             },
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                Err(ConfigError::new(format!("cannot read {path}: {err}")))
+            }
             Err(_) => {
                 // No config file present — that is fine, defaults apply.
                 Ok(Config::default())
@@ -435,6 +566,96 @@ impl Config {
     /// to change. A missing config file is *not* an error (defaults apply); this
     /// only rejects values that are present but wrong.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.display.timezone.parse::<chrono_tz::Tz>().is_err() {
+            return Err(ConfigError::new(
+                "display.timezone must be an IANA timezone such as Europe/Budapest",
+            ));
+        }
+        let mut names = std::collections::HashSet::new();
+        let mut starts = std::collections::HashSet::new();
+        for p in &self.display.periods {
+            if !matches!(p.name.as_str(), "morning" | "daytime" | "evening" | "night")
+                || !names.insert(&p.name)
+                || !starts.insert(&p.start)
+                || p.start.len() != 5
+                || chrono::NaiveTime::parse_from_str(&p.start, "%H:%M").is_err()
+                || p.sections.iter().any(|s| {
+                    !matches!(
+                        s.as_str(),
+                        "weather"
+                            | "climate"
+                            | "calendar"
+                            | "transit"
+                            | "news"
+                            | "energy"
+                            | "history"
+                            | "forecast"
+                    )
+                })
+            {
+                return Err(ConfigError::new("display.periods requires unique period names and HH:MM starts and known sections (see example)"));
+            }
+        }
+        if names.is_empty() {
+            return Err(ConfigError::new(
+                "display.periods must contain at least one period",
+            ));
+        }
+        let ha = &self.home_assistant;
+        if !(1..=60).contains(&self.timeout_secs)
+            || !(10..=3600).contains(&self.snapshot_secs)
+            || !(10..=3600).contains(&ha.refresh_secs)
+            || !(60..=604800).contains(&ha.stale_secs)
+            || !(0..=48).contains(&ha.history_hours)
+        {
+            return Err(ConfigError::new("expected timeout_secs 1..60, snapshot_secs and Home Assistant refresh_secs 10..3600, stale_secs 60..604800 and history_hours 0..48"));
+        }
+        if ha.enabled {
+            if !valid_http(&ha.url)
+                || ha.url.contains('?')
+                || ha.token.as_deref().is_none_or(|t| t.trim().is_empty())
+            {
+                return Err(ConfigError::new("Home Assistant needs a valid server URL and MIRROR_HA_TOKEN (SUPERVISOR_TOKEN in App mode)"));
+            }
+            if ha.entities().next().is_none() {
+                return Err(ConfigError::new(
+                    "configure at least one Home Assistant entity or disable the provider",
+                ));
+            }
+            for (key, id) in ha.entities() {
+                let prefix = if key == "weather" {
+                    "weather."
+                } else {
+                    "sensor."
+                };
+                if !id.strip_prefix(prefix).is_some_and(|s| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                }) {
+                    return Err(ConfigError::new(format!(
+                        "home_assistant.{key} must be a single {prefix} entity or empty"
+                    )));
+                }
+            }
+        }
+        if self.news.feeds.len() > 16
+            || self.transit.stops.len() > 16
+            || self.calendar.lookahead_days > 90
+            || !(1..=100).contains(&self.article_limit)
+        {
+            return Err(ConfigError::new(
+                "maximum 16 feeds or stops, 90 calendar days and article_limit 1..100",
+            ));
+        }
+        if !valid_http(&self.weather.forecast_base_url)
+            || !valid_http(&self.weather.air_quality_base_url)
+            || !valid_http(&self.transit.base_url)
+        {
+            return Err(ConfigError::new(
+                "weather and transit base URLs must be http(s) without credentials",
+            ));
+        }
         // Bind address must parse as a socket address (host:port).
         if let Err(err) = self.server.bind.parse::<std::net::SocketAddr>() {
             return Err(ConfigError::new(format!(
@@ -477,13 +698,19 @@ impl Config {
             ));
         }
         if self.weather.aqi_refresh_secs == 0 {
-            return Err(ConfigError::new("weather.aqi_refresh_secs must be > 0 (seconds)"));
+            return Err(ConfigError::new(
+                "weather.aqi_refresh_secs must be > 0 (seconds)",
+            ));
         }
         if self.news.news_refresh_secs == 0 {
-            return Err(ConfigError::new("news.news_refresh_secs must be > 0 (seconds)"));
+            return Err(ConfigError::new(
+                "news.news_refresh_secs must be > 0 (seconds)",
+            ));
         }
         if self.calendar.refresh_secs == 0 {
-            return Err(ConfigError::new("calendar.refresh_secs must be > 0 (seconds)"));
+            return Err(ConfigError::new(
+                "calendar.refresh_secs must be > 0 (seconds)",
+            ));
         }
         if self.calendar.lookahead_days == 0 {
             return Err(ConfigError::new(
@@ -498,7 +725,15 @@ impl Config {
                 "transit.refresh_secs must be > 0 (seconds)",
             ));
         }
-        if self.transit.enabled && self.transit.stops.is_empty() {
+        if !(1..=180).contains(&self.transit.walking_minutes) {
+            return Err(ConfigError::new(
+                "transit.walking_minutes must be in 1..180",
+            ));
+        }
+        if self.transit.enabled
+            && (self.transit.stops.is_empty()
+                || self.transit.stops.iter().any(|s| s.trim().is_empty()))
+        {
             return Err(ConfigError::new(
                 "transit.stops must list at least one BKK FUTÁR stop when transit.enabled = true",
             ));
@@ -523,10 +758,9 @@ impl Config {
                     "news.feeds[{i}].url must be a non-empty http(s) feed URL",
                 )));
             }
-            if !(feed.url.starts_with("http://") || feed.url.starts_with("https://")) {
+            if !valid_http(&feed.url) {
                 return Err(ConfigError::new(format!(
-                    "news.feeds[{i}].url {:?} must start with http:// or https://",
-                    feed.url
+                    "news.feeds[{i}].url must start with http:// or https:// and omit credentials"
                 )));
             }
         }
@@ -538,13 +772,10 @@ impl Config {
                     "calendar.url must be a non-empty CalDAV server URL when calendar.enabled = true",
                 ));
             }
-            if !(self.calendar.url.starts_with("http://")
-                || self.calendar.url.starts_with("https://"))
-            {
-                return Err(ConfigError::new(format!(
-                    "calendar.url {:?} must start with http:// or https://",
-                    self.calendar.url
-                )));
+            if !valid_http(&self.calendar.url) {
+                return Err(ConfigError::new(
+                    "calendar.url must start with http:// or https:// and omit credentials",
+                ));
             }
             if self.calendar.username.trim().is_empty() {
                 return Err(ConfigError::new(
@@ -594,8 +825,14 @@ mod tests {
             .expect_err("malformed config must be rejected");
         // The message must be actionable: name the file and point to a fix.
         let msg = err.to_string();
-        assert!(msg.contains("not valid TOML"), "message should explain the problem: {msg}");
-        assert!(msg.contains("mirror.example.toml"), "message should point to a fix: {msg}");
+        assert!(
+            msg.contains("not valid TOML"),
+            "message should explain the problem: {msg}"
+        );
+        assert!(
+            msg.contains("mirror.example.toml"),
+            "message should point to a fix: {msg}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -620,7 +857,11 @@ mod tests {
         }
         let mut cfg = Config::default();
         cfg.calendar.lookahead_days = 0;
-        assert!(cfg.validate().unwrap_err().to_string().contains("calendar.lookahead_days"));
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("calendar.lookahead_days"));
     }
 
     /// A valid config file parses and validates.
@@ -644,7 +885,11 @@ mod tests {
         let mut cfg = Config::default();
         cfg.server.bind = "not-an-address".to_string();
         let err = cfg.validate().expect_err("invalid bind must be rejected");
-        assert!(err.to_string().contains("server.bind"), "message should name the field: {}", err);
+        assert!(
+            err.to_string().contains("server.bind"),
+            "message should name the field: {}",
+            err
+        );
     }
 
     /// Out-of-range coordinates fail fast, naming the field.
@@ -653,12 +898,18 @@ mod tests {
         let mut cfg = Config::default();
         cfg.weather.lat = 91.0;
         let err = cfg.validate().expect_err("lat > 90 must be rejected");
-        assert!(err.to_string().contains("weather.lat"), "message should name the field: {err}");
+        assert!(
+            err.to_string().contains("weather.lat"),
+            "message should name the field: {err}"
+        );
 
         let mut cfg = Config::default();
         cfg.weather.lon = -181.0;
         let err = cfg.validate().expect_err("lon < -180 must be rejected");
-        assert!(err.to_string().contains("weather.lon"), "message should name the field: {err}");
+        assert!(
+            err.to_string().contains("weather.lon"),
+            "message should name the field: {err}"
+        );
     }
 
     /// A zero refresh interval would busy-loop, so it fails fast.
@@ -682,14 +933,19 @@ mod tests {
             name: String::new(),
         });
         let err = cfg.validate().expect_err("empty feed url must be rejected");
-        assert!(err.to_string().contains("news.feeds[0].url"), "message should name the field: {err}");
+        assert!(
+            err.to_string().contains("news.feeds[0].url"),
+            "message should name the field: {err}"
+        );
 
         let mut cfg = Config::default();
         cfg.news.feeds.push(FeedConfig {
             url: "ftp://example.com/feed".to_string(),
             name: String::new(),
         });
-        let err = cfg.validate().expect_err("non-http feed url must be rejected");
+        let err = cfg
+            .validate()
+            .expect_err("non-http feed url must be rejected");
         assert!(
             err.to_string().contains("http:// or https://"),
             "message should explain the requirement: {err}"
@@ -703,7 +959,9 @@ mod tests {
         let mut cfg = Config::default();
         cfg.calendar.enabled = true;
         cfg.calendar.username = String::new();
-        let err = cfg.validate().expect_err("enabled calendar without username must be rejected");
+        let err = cfg
+            .validate()
+            .expect_err("enabled calendar without username must be rejected");
         assert!(
             err.to_string().contains("calendar.username"),
             "message should name the field: {err}"
@@ -793,5 +1051,60 @@ refresh_secs = 300
         assert_eq!(e.to_string(), "boom");
         let boxed: Box<dyn std::error::Error> = Box::new(e);
         assert_eq!(boxed.to_string(), "boom");
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+    #[test]
+    fn app_locks_origin_paths_and_keeps_secrets_out_of_configuration() {
+        let mut c = Config::app_options(
+            r#"{"server":{"bind":"127.0.0.1:1"},"snapshot_path":"ignored",
+            "home_assistant":{"enabled":true,"url":"https://example.com","token":"ignored",
+            "co2":"sensor.example_second_room_temperature"},"transit":{"api_key":"ignored"}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.mode, Mode::App);
+        assert_eq!(c.server.bind, "0.0.0.0:8099");
+        assert_eq!(c.snapshot_path, "/data/snapshot.json");
+        assert_eq!(c.home_assistant.url, "http://supervisor/core");
+        assert_eq!(
+            c.home_assistant.co2,
+            c.home_assistant.second_room_temperature
+        );
+        assert!(c.home_assistant.token.is_none() && c.transit.api_key.is_none());
+        assert!(c.validate().is_err());
+        c.home_assistant.token = Some("test".into());
+        c.validate().unwrap();
+        assert_eq!(c.home_assistant.entities().count(), 6);
+        c.home_assistant.energy_enabled = true;
+        c.home_assistant.weather_enabled = true;
+        assert_eq!(c.home_assistant.entities().count(), 9);
+        for id in [
+            "../states",
+            "device_tracker.",
+            "sensor.",
+            "sensor.a,b",
+            "sensor.a?x",
+        ] {
+            c.home_assistant.co2 = id.into();
+            assert!(c.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn standalone_example_and_bad_schedules() {
+        let mut c: Config = toml::from_str(include_str!("../config/mirror.example.toml")).unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.mode, Mode::Standalone);
+        assert!(!c.home_assistant.enabled);
+        c.display.periods[0].start = "09:00".into();
+        assert!(c.validate().is_err());
+        c.display.periods[0].start = "29:00".into();
+        assert!(c.validate().is_err());
+        c.display.periods = periods();
+        c.display.timezone = "not a timezone".into();
+        assert!(c.validate().is_err());
     }
 }

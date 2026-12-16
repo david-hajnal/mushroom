@@ -1,7 +1,21 @@
 config/mirror.toml
+deploy/mirror.local.env
+.env
 target
 .agent
 docs
 data
 
 /mirror.toml
+
+/HA_HANDOVER.md
+/private/
+/config.toml
+/config/*.local.*
+.env.*
+!.env.example
+*.local.env
+*.pem
+*.key
+**/options.json
+**/snapshot.json

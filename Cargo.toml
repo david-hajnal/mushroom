@@ -1,6 +1,6 @@
 [package]
 name = "magic-mirror"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Magic Mirror — read-only always-on portrait dashboard (calendar, weather, transit, news)."
 
@@ -14,6 +14,8 @@ chrono = { version = "0.4", features = ["serde"] }
 toml = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 quick-xml = "0.36"
+cpufeatures = "=0.3.1"
+chrono-tz = "0.10"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

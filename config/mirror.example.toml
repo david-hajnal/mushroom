@@ -11,6 +11,13 @@
 # error if a value is invalid (e.g. an out-of-range coordinate or a zero
 # refresh interval). A missing file is fine — defaults apply.
 
+static_dir = "static"
+snapshot_path = "data/snapshot.json"
+timeout_secs = 5
+snapshot_secs = 120
+open_meteo = true
+article_limit = 12
+
 # --- Server -----------------------------------------------------------------
 [server]
 # Socket address to bind. Default "127.0.0.1:3000" (same-device kiosk).
@@ -22,7 +29,15 @@ bind = "127.0.0.1:3000"
 # IANA timezone used to stamp the dashboard payload.
 timezone = "Europe/Budapest"
 # BCP-47 locale for the frontend.
-locale = "hu-HU"
+locale = "en-GB"
+
+# Clock stays visible. Each period continues until the next start, across midnight.
+periods = [
+  {name="morning", start="07:00", sections=["weather","climate","history","calendar","transit"]},
+  {name="daytime", start="09:00", sections=["weather","climate","calendar","transit","news","energy"]},
+  {name="evening", start="18:00", sections=["weather","climate","history","calendar","forecast","energy"]},
+  {name="night", start="20:00", sections=["weather","climate"]},
+]
 
 # --- Weather / air-quality (Open-Meteo) -------------------------------------
 [weather]
@@ -51,7 +66,7 @@ name = "Example feed"
 # name = "Another"
 
 # --- Calendar (CalDAV) ------------------------------------------------------
-# Disabled by default (the dashboard keeps its mock calendar section).
+# Disabled by default (the calendar is hidden).
 # When enabled, `url` and `username` are required; the app password is
 # env-only (MIRROR_CALDAV_APP_PASSWORD) and must NOT be set here.
 [calendar]
@@ -60,13 +75,14 @@ url = "https://caldav.icloud.com/"
 username = ""
 # Names of the calendars to show (empty = every calendar under the home).
 calendar_names = []
+show_details = false # Busy only. Set true to include titles, locations and calendar names.
 refresh_secs = 300           # 5 min
 # Rolling window from now: 1 = next 24h, 2 = next 48h, 7 = next week (168h).
 # Must be positive. Env override: MIRROR_CALENDAR_LOOKAHEAD_DAYS.
 lookahead_days = 7
 
 # --- Transit (BKK FUTÁR) ----------------------------------------------------
-# Disabled by default (the dashboard keeps its mock transit section).
+# Disabled by default (transit is hidden).
 # When enabled, at least one `stops` entry is required; the API key is
 # env-only (MIRROR_BKK_API_KEY, from opendata.bkk.hu) and must NOT be set here.
 # Data source: BKK Zrt., CC BY 4.0.
@@ -82,8 +98,21 @@ refresh_secs = 30            # 30 s (spec §8 transit cadence)
 # Base URL (overridable for tests / self-hosted mirrors of the API).
 base_url = "https://futar.bkk.hu/api/query/v1/ws/otp/api/where/"
 
-# --- Paths ------------------------------------------------------------------
-# Directory holding the static frontend (index.html + assets/).
-static_dir = "static"
-# Where the last-good snapshot is persisted (Slice 6 restart recovery).
-snapshot_path = "data/snapshot.json"
+# Standalone only. Supply MIRROR_HA_TOKEN in the environment.
+[home_assistant]
+url = "https://homeassistant.local:8123" # Use the actual Core origin
+enabled = false
+refresh_secs = 60
+stale_secs = 1800
+history_hours = 24
+living_temperature = "sensor.example_living_temperature"
+living_humidity = "sensor.example_living_humidity"
+co2 = "sensor.example_co2"
+air_quality = "sensor.example_air_quality"
+second_room_temperature = "sensor.example_second_room_temperature"
+second_room_humidity = "sensor.example_second_room_humidity"
+energy_enabled = false
+power = "sensor.example_power"
+energy = "sensor.example_energy"
+weather_enabled = false
+weather = "weather.home"
