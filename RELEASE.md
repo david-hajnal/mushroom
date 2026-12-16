@@ -19,21 +19,17 @@ git diff --check
 git diff --cached --stat
 git check-ignore HA_HANDOVER.md private/home-assistant.yaml .env data/snapshot.json
 sh deploy/package-app.sh
-python3 deploy/validate-app.py v0.1.0
+python3 deploy/validate-app.py v0.1.1
 gh auth status
-git tag --list v0.1.0
+git tag --list v0.1.1
+git ls-remote origin refs/tags/v0.1.1 refs/heads/release/0.1.1
 ```
 
-If the tag exists, investigate and choose a new version. The first candidate intentionally excludes any unrelated deploy/mirror.sh mode change.
+Both ref checks should return no matches. Stop if either ref exists or a check fails. Preserve the published macOS tag and release v0.1.0. Rename only the local candidate branch. The first candidate intentionally excludes any unrelated deploy/mirror.sh mode change.
 
 ```sh
-git switch -c release/0.1.0
-git add .dockerignore .gitignore .github/workflows/app.yml .github/workflows/release-macos.yml \
-  Cargo.toml Cargo.lock Dockerfile README.md RELEASE.md repository.yaml config/mirror.example.toml \
-  magic_mirror/{config.yaml,README.md,DOCS.md,CHANGELOG.md} \
-  deploy/{app-entrypoint.sh,check-public.sh,copy-local-app.sh,package-app.sh,validate-app.py} \
-  src/{api,backoff,calendar,config,home,main,news,persistence,refresh,transit,weather}.rs \
-  static/index.html static/assets/{app.js,style.css} tests/app_smoke.py tests/frontend/home.test.cjs
+git branch -m release/0.1.0 release/0.1.1
+git add -- Cargo.toml Cargo.lock Dockerfile static/index.html magic_mirror/config.yaml magic_mirror/CHANGELOG.md RELEASE.md
 git diff --cached --check
 git diff --cached --stat
 git diff --cached
@@ -43,8 +39,8 @@ git status --short -uall
 After reviewing and approving the exact changes, commit and push only the candidate branch.
 
 ```sh
-git commit -m "Distribute Magic Mirror as a prebuilt Home Assistant App"
-git push -u origin release/0.1.0
+git commit -m "Prepare Magic Mirror 0.1.1"
+git push -u origin release/0.1.1
 ```
 
 Define this helper in the same terminal. If a run has not appeared yet, wait and repeat. Check the commit and event in Actions. The branch run must pass before tagging.
@@ -58,7 +54,7 @@ watch_mirror_run() {
   test -n "$run_id" || { echo "Run not found yet"; return 1; }
   gh run watch "$run_id" --exit-status
 }
-watch_mirror_run release/0.1.0
+watch_mirror_run release/0.1.1
 ```
 
 ## Publish from the tested commit
@@ -66,11 +62,11 @@ watch_mirror_run release/0.1.0
 Keep the candidate frozen. Confirm no changes since the successful branch run. The tag also triggers the separate macOS draft release workflow. That draft has its own checks and does not control App distribution.
 
 ```sh
-git diff --exit-code origin/release/0.1.0 HEAD
-test "$(git rev-parse HEAD)" = "$(git rev-parse origin/release/0.1.0)" &&
-  git tag -a v0.1.0 -m "Magic Mirror 0.1.0" &&
-  git push origin refs/tags/v0.1.0
-watch_mirror_run v0.1.0
+git diff --exit-code origin/release/0.1.1 HEAD
+test "$(git rev-parse HEAD)" = "$(git rev-parse origin/release/0.1.1)" &&
+  git tag -a v0.1.1 -m "Magic Mirror 0.1.1" &&
+  git push origin refs/tags/v0.1.1
+watch_mirror_run v0.1.1
 gh run list --commit "$(git rev-parse HEAD)"
 ```
 
@@ -91,22 +87,22 @@ Alternatively use **GitHub profile → Packages → mushroom → Package setting
 Run this on the development machine. The script pulls linux/arm64 first and then linux/amd64 using isolated Docker credentials. It verifies architecture, version and release commit. Both results must be true. Record the registry digest.
 
 ```sh
-bash deploy/check-public.sh 0.1.0 "$(git rev-parse 'v0.1.0^{commit}')"
-docker buildx imagetools inspect ghcr.io/david-hajnal/mushroom:0.1.0
+bash deploy/check-public.sh 0.1.1 "$(git rev-parse 'v0.1.1^{commit}')"
+docker buildx imagetools inspect ghcr.io/david-hajnal/mushroom:0.1.1
 ```
 
 Only after successful anonymous verification, open the promotion PR. For manifest changes the promotion job repeats both pulls against the PR head. Do not add commits after tagging. Review that main has not diverged before merging.
 
 ```sh
-gh pr create --base main --head release/0.1.0 --title "Release Magic Mirror 0.1.0" --body "Verified public GHCR images for ARM64 and AMD64."
-gh pr checks release/0.1.0 --watch
-gh pr diff release/0.1.0
+gh pr create --base main --head release/0.1.1 --title "Release Magic Mirror 0.1.1" --body "Verified public GHCR images for ARM64 and AMD64."
+gh pr checks release/0.1.1 --watch
+gh pr diff release/0.1.1
 ```
 
 After all required checks pass and the owner approves promotion, merge the reviewed head.
 
 ```sh
-gh pr merge release/0.1.0 --merge --match-head-commit "$(git rev-parse 'v0.1.0^{commit}')"
+gh pr merge release/0.1.1 --merge --match-head-commit "$(git rev-parse 'v0.1.1^{commit}')"
 git fetch origin
 git switch main
 git merge --ff-only origin/main

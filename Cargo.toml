@@ -1,6 +1,6 @@
 [package]
 name = "magic-mirror"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Magic Mirror — read-only always-on portrait dashboard (calendar, weather, transit, news)."
 

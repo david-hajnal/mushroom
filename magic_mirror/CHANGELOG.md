@@ -1,4 +1,4 @@
-# 0.1.0
+# 0.1.1
 
 - Initial Supervisor App package for aarch64 and amd64 with Ingress and private persistent storage.
 - Add Home Assistant climate, filtered CO₂ history, optional weather and experimental electricity readings.
