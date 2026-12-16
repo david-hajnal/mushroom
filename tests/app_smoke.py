@@ -4,10 +4,12 @@ Run from the repo root after docker build --platform linux/arm64 -t magic-mirror
 No connection to Home Assistant. The disposable internal network has no published ports.
 """
 
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import time
 
@@ -101,7 +103,13 @@ def check(path, containers):
     docker("stop", app)
     logs = docker("logs", app)
     assert "event=stopped" in logs and "fixture-token" not in logs
-    assert "fixture-token" not in (path / "snapshot.json").read_text()
+    # The stopped app owns the 0600 file. Inspect Docker's tar stream without
+    # opening the bind-mounted file as the runner or extracting a host copy.
+    archive = subprocess.check_output(["docker", "cp", f"{app}:/data/snapshot.json", "-"])
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        snapshot = tar.getmember("snapshot.json")
+        assert snapshot.isfile() and snapshot.mode == 0o600, oct(snapshot.mode)
+        assert b"fixture-token" not in tar.extractfile(snapshot).read()
 
     docker("rm", "-f", proxy)
     containers.remove(proxy)
