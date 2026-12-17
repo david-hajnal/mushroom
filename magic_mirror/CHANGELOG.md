@@ -1,3 +1,9 @@
+# 0.1.2
+
+- Restore custom HTTPS CalDAV servers. Existing App users must set `calendar.url` explicitly, including for iCloud. Standalone defaults are unchanged.
+- Keep the dashboard running when calendar settings are incomplete. Check the App log for the field to correct.
+- Block cross-origin CalDAV credential forwarding except between supported iCloud CalDAV hosts.
+
 # 0.1.1
 
 - Initial Supervisor App package for aarch64 and amd64 with Ingress and private persistent storage.

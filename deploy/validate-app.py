@@ -61,6 +61,8 @@ def validate(schema, value):
 
 
 validate(app["schema"], app["options"])
+require(app["schema"]["calendar"].get("url") == "str?", "Calendar URL must be optional")
+require(app["options"]["calendar"].get("url") == "", "No implicit App calendar endpoint")
 require(not app["options"]["home_assistant"]["enabled"], "Private mappings must be opt-in")
 with tarfile.open("target/magic_mirror.tar.gz") as archive:
     local = yaml.safe_load(archive.extractfile("config.yaml"))

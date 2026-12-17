@@ -68,6 +68,10 @@ def check(path, containers):
     assert config["ingress_port"] == 8099 and config["homeassistant_api"]
     assert not any(config.get(k) for k in ("ports", "host_network", "privileged", "map", "docker_api"))
     options = config["options"]
+    # Simulate an enabled pre-0.1.2 calendar without a server URL.
+    options["calendar"].pop("url")
+    options["calendar"].update(enabled=True, username="fixture")
+    options["caldav_password"] = "mock-password"
     options["open_meteo"] = False
     options["home_assistant"]["enabled"] = True
     (path / "options.json").write_text(json.dumps(options))
@@ -89,6 +93,7 @@ def check(path, containers):
     body = get("api/v1/dashboard")
     data = json.loads(body)
     assert data["providers"]["home_assistant"] == "fresh"
+    assert data["providers"]["calendar"] == "unavailable"
     assert len(data["home_assistant"]["history"]) == 2
     assert len(data["home_assistant"]["readings"]) == 6
     assert "fixture-token" not in body and "test-only" not in body
@@ -101,7 +106,9 @@ def check(path, containers):
     )
     assert "403" in docker("exec", app, "bash", "-c", direct)
     docker("stop", app)
-    logs = docker("logs", app)
+    logs = subprocess.check_output(["docker", "logs", app], stderr=subprocess.STDOUT, text=True)
+    assert "provider=calendar error=invalid_configuration" in logs and "calendar.url" in logs
+    assert "mock-password" not in logs
     assert "event=stopped" in logs and "fixture-token" not in logs
     # The stopped app owns the 0600 file. Inspect Docker's tar stream without
     # opening the bind-mounted file as the runner or extracting a host copy.

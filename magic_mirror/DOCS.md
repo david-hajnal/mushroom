@@ -21,10 +21,32 @@ Supervisor grants administrator-level Core proxy access. The code only reads con
 
 - History needs Recorder coverage. Five-minute averages use recorded samples, with gaps left empty. Set `history_hours` from 0 to 48, default 24. Zero disables requests. Reduce the window if the response exceeds 2 MiB.
 - Enable `weather_enabled` with a weather entity for current conditions in the same slot. Open-Meteo supplies forecast, pressure and European AQI. For experimental electricity configure `power` and `energy` first, then enable `energy_enabled`.
-- Apple CalDAV uses `calendar.username`, `calendar.calendar_names`, `calendar.enabled` and the top-level `caldav_password` field for an app-specific password. Empty names select every calendar. Keep `show_details` false for Busy-only events. Enabling details exposes names, titles and locations. Descriptions remain hidden. Events may disappear after their start.
 - BKK needs `transit.stops`, optional quoted `routes`, `transit.enabled` and top-level `bkk_key`. The upcoming horizon is `walking_minutes`. Use public RSS/Atom URLs and optional names in `news.feeds`. The default article limit is 12.
 - Enter credentials privately in Supervisor. Protect resolved options, private data and backups. Never share raw logs, snapshots or configuration.
 - Set `display.timezone` and unique local HH:MM starts in `display.periods`. Defaults are morning 07:00, daytime 09:00, evening 18:00 and night 20:00. History appears morning and evening by default. Night dims the page. Section visibility does not restrict backend data access.
+
+## CalDAV calendars
+
+When upgrading from 0.1.1, enter the server explicitly, even for iCloud. Leave the calendar disabled until you have verified the HTTPS host. The App sends HTTP Basic credentials on its first discovery request. Use the server account name and enter its password privately in the top-level `caldav_password` field. The entrypoint passes it to Rust as `MIRROR_CALDAV_APP_PASSWORD`. Never put credentials in the URL.
+
+Merge these example settings into your existing options. Replace the example URL and username before enabling.
+
+```yaml
+calendar:
+  enabled: true
+  url: "https://dav.example.org"
+  username: "calendar-user"
+  calendar_names: []
+  show_details: false
+  refresh_secs: 300
+  lookahead_days: 7
+```
+
+The client appends `/.well-known/caldav` to the base URL. Omit query strings and fragments. Custom discovery redirects and DAV links must stay on the same HTTPS host and port. Use the canonical server if discovery points elsewhere. For iCloud, explicitly use `https://caldav.icloud.com/` with the account and app-specific password. Discovery can follow numbered iCloud CalDAV shards.
+
+An empty list selects all discovered calendars. To filter, list exact display names. Busy-only mode hides names, titles and locations. Set `show_details` to true to display them. Descriptions remain hidden. Events may disappear after their start.
+
+A disabled calendar needs no URL. Missing or invalid calendar settings leave calendar data unavailable while other providers run. Check the App log for `provider=calendar`, correct the named option, save and restart. Standalone TOML retains its existing default endpoint.
 
 ## Updates and recovery
 
