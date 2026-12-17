@@ -21,7 +21,7 @@ FROM runtime AS platform-amd64
 LABEL io.hass.arch="amd64"
 
 FROM platform-${TARGETARCH}
-ARG BUILD_VERSION=0.1.1
+ARG BUILD_VERSION=0.1.2
 ARG REVISION=local
 LABEL io.hass.type="app" \
       io.hass.version="${BUILD_VERSION}" \

@@ -1,6 +1,6 @@
 name: Magic Mirror
 description: Read-only household dashboard with weather, indoor climate, calendars, transit and news
-version: "0.1.1"
+version: "0.1.2"
 slug: magic_mirror
 image: ghcr.io/david-hajnal/mushroom
 url: https://github.com/david-hajnal/mushroom
@@ -58,6 +58,7 @@ options:
         sections: [weather, climate]
   calendar:
     enabled: false
+    url: ""
     calendar_names: []
     show_details: false
     refresh_secs: 300
@@ -106,6 +107,7 @@ schema:
           - list(weather|climate|history|calendar|transit|news|forecast|energy)
   calendar:
     enabled: bool
+    url: str?
     username: str?
     calendar_names: [str]
     show_details: bool

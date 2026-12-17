@@ -448,14 +448,80 @@ impl Default for WeatherConfig {
 }
 
 impl Config {
+    fn isolate_invalid_calendar(&mut self) {
+        if self.mode == Mode::App {
+            if let Err(reason) = self.check_app_calendar() {
+                eprintln!("provider=calendar error=invalid_configuration {reason}");
+                // Both the snapshot restore and refresh worker check enabled.
+                self.calendar = CalendarConfig {
+                    url: String::new(),
+                    ..Default::default()
+                };
+            }
+        }
+    }
+
+    fn check_app_calendar(&self) -> Result<(), &'static str> {
+        let c = &self.calendar;
+        if c.refresh_secs == 0 || !(1..=90).contains(&c.lookahead_days) {
+            return Err("set calendar.refresh_secs > 0 and calendar.lookahead_days to 1..90");
+        }
+        if !c.enabled {
+            return Ok(());
+        }
+        if !valid_http(&c.url)
+            || c.url.contains(['\\', '?'])
+            || c.url.chars().any(char::is_whitespace)
+            || !c.url.split_once("://").is_some_and(|(scheme, rest)| {
+                scheme.eq_ignore_ascii_case("https")
+                    && !rest.starts_with('/')
+                    && !rest.split('/').next().unwrap_or_default().contains('@')
+            })
+        {
+            return Err("set calendar.url to an explicit HTTPS server base URL without credentials, query or fragment");
+        }
+        if c.username.trim().is_empty()
+            || c.username.contains(':')
+            || c.username.chars().any(char::is_control)
+        {
+            return Err("set calendar.username to a valid Basic auth account");
+        }
+        if c.app_password
+            .as_deref()
+            .is_none_or(|p| p.trim().is_empty())
+        {
+            return Err("set the caldav_password App option");
+        }
+        Ok(())
+    }
+
     fn app_options(text: &str) -> Result<Self, ConfigError> {
-        let mut cfg: Self = serde_json::from_str(text).map_err(|e| {
+        let mut options: serde_json::Value = serde_json::from_str(text).map_err(|e| {
             ConfigError::new(format!(
                 "invalid /data/options.json at line {}, column {} (check App configuration)",
                 e.line(),
                 e.column()
             ))
         })?;
+        // Parse calendar separately so malformed settings cannot stop other providers.
+        let calendar = options
+            .as_object_mut()
+            .and_then(|map| map.remove("calendar"));
+        let mut cfg: Self = serde_json::from_value(options)
+            .map_err(|_| ConfigError::new("invalid App options (check field types)"))?;
+        cfg.calendar.url.clear();
+        if let Some(mut calendar) = calendar {
+            // Never inherit the standalone iCloud default, even on upgrades.
+            if let Some(map) = calendar.as_object_mut() {
+                map.entry("url").or_insert_with(|| "".into());
+            }
+            match serde_json::from_value(calendar) {
+                Ok(settings) => cfg.calendar = settings,
+                Err(_) => {
+                    eprintln!("provider=calendar error=invalid_options check calendar field types")
+                }
+            }
+        }
         cfg.mode = Mode::App;
         cfg.server.bind = "0.0.0.0:8099".into();
         cfg.snapshot_path = "/data/snapshot.json".into();
@@ -515,6 +581,7 @@ impl Config {
         cfg.transit.api_key = std::env::var("MIRROR_BKK_API_KEY")
             .ok()
             .filter(|v| !v.is_empty());
+        cfg.isolate_invalid_calendar();
         cfg.validate()?;
         if cfg.calendar.enabled && cfg.calendar.app_password.is_none() {
             return Err(ConfigError::new(
@@ -1057,6 +1124,86 @@ refresh_secs = 300
 #[cfg(test)]
 mod app_tests {
     use super::*;
+    #[test]
+    fn app_calendar_requires_explicit_https_and_credentials() {
+        for url in [
+            "https://dav.example.test:8443/base",
+            "https://caldav.icloud.com/",
+        ] {
+            let mut cfg = Config::app_options(
+                &serde_json::json!({"calendar": {
+                    "enabled":true, "url":url, "username":"user", "show_details":true,
+                    "calendar_names":["Work"]
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            assert!(cfg
+                .check_app_calendar()
+                .unwrap_err()
+                .contains("caldav_password"));
+            cfg.calendar.app_password = Some("fixture".into());
+            cfg.isolate_invalid_calendar();
+            assert!(cfg.calendar.enabled && cfg.calendar.show_details);
+            assert_eq!(cfg.calendar.url, url);
+            assert_eq!(cfg.calendar.calendar_names, ["Work"]);
+        }
+    }
+
+    #[test]
+    fn invalid_app_calendar_cannot_start_worker_or_break_other_providers() {
+        for calendar in [
+            serde_json::json!({"enabled":true,"username":"user"}),
+            serde_json::json!({"enabled":true,"url":"https://dav.example.test"}),
+            serde_json::json!({"enabled":true,"url":42}),
+            serde_json::json!({"enabled":true,"url":"https://dav.example.test","username":"user","refresh_secs":0}),
+        ] {
+            let mut cfg = Config::app_options(
+                &serde_json::json!({"calendar":calendar,"article_limit":8}).to_string(),
+            )
+            .unwrap();
+            cfg.calendar.app_password = Some("fixture".into());
+            cfg.isolate_invalid_calendar();
+            assert!(!cfg.calendar.enabled);
+            assert!(cfg.calendar.url.is_empty());
+            assert_eq!(cfg.article_limit, 8);
+            cfg.validate().unwrap();
+        }
+        let mut cfg = Config::app_options(r#"{"calendar":{"enabled":false}}"#).unwrap();
+        assert!(cfg.calendar.url.is_empty());
+        cfg.check_app_calendar().unwrap();
+        cfg.calendar.enabled = true;
+        cfg.calendar.username = "user".into();
+        cfg.calendar.app_password = Some("fixture".into());
+        for url in [
+            "",
+            "invalid",
+            "http://dav.test",
+            "https:///dav.test",
+            "https://user@dav.test",
+            "https://dav.test/?x",
+            "https://dav.test/#fragment",
+        ] {
+            cfg.calendar.url = url.into();
+            assert!(cfg
+                .check_app_calendar()
+                .unwrap_err()
+                .contains("calendar.url"));
+        }
+    }
+
+    #[test]
+    fn standalone_calendar_keeps_toml_and_legacy_default() {
+        let cfg: Config = toml::from_str(
+            "[calendar]\nenabled=true\nusername='local'\nurl='http://dav.test:8080'",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.calendar.url, "http://dav.test:8080");
+        let cfg: Config = toml::from_str("[calendar]\nusername='user'").unwrap();
+        assert_eq!(cfg.calendar.url, "https://caldav.icloud.com/");
+    }
+
     #[test]
     fn app_locks_origin_paths_and_keeps_secrets_out_of_configuration() {
         let mut c = Config::app_options(

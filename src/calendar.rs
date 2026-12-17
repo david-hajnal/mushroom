@@ -934,14 +934,20 @@ fn resolve_url(base: &str, maybe_relative: &str) -> Result<String, String> {
     let joined = base
         .join(maybe_relative)
         .map_err(|e| format!("cannot resolve CalDAV reference: {e}"))?;
-    // iCloud discovery may move to a different CalDAV shard. Never send
-    // Basic credentials outside iCloud or downgrade an HTTPS connection.
+    // Only the explicit iCloud CalDAV service and its numbered shards
+    // may exchange authenticated discovery requests across origins.
     let icloud = |url: &reqwest::Url| {
-        url.host_str()
-            .is_some_and(|host| host.ends_with(".icloud.com") || host == "icloud.com")
+        url.scheme() == "https"
+            && url.port().is_none()
+            && url.host_str().is_some_and(|host| {
+                host == "caldav.icloud.com"
+                    || host
+                        .strip_prefix('p')
+                        .and_then(|h| h.strip_suffix("-caldav.icloud.com"))
+                        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+            })
     };
-    if (base.scheme() == "https" && joined.scheme() != "https")
-        || (icloud(&base) && !icloud(&joined))
+    if (base.origin() != joined.origin() && !(icloud(&base) && icloud(&joined)))
         || !joined.username().is_empty()
         || joined.password().is_some()
     {
@@ -2084,13 +2090,20 @@ mod tests {
       </d:prop>
     <d:status>HTTP/1.1 200 OK</d:status></d:propstat>
   </d:response>
+  <d:response>
+    <d:href>/calendars/john/Work/</d:href>
+    <d:propstat><d:prop>
+      <d:resourcetype><c:calendar xmlns:c="urn:ietf:params:xml:ns:caldav"/></d:resourcetype>
+      <d:displayname>Work</d:displayname>
+    </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+  </d:response>
 </d:multistatus>"#,
                         )
                     },
                 ),
             )
             .route(
-                "/calendars/john/Personal/",
+                "/calendars/john/{name}/",
                 any(
                     |ext: Extension<Seen>, method: Method, uri: axum::http::Uri| async move {
                         record(ext, method, uri).await;
@@ -2113,6 +2126,15 @@ mod tests {
                     },
                 ),
             )
+            .layer(axum::middleware::from_fn(
+                |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                    assert_eq!(
+                        req.headers()["authorization"],
+                        "Basic am9obkBleGFtcGxlLmNvbTphcHAtcGFzc3dvcmQ="
+                    );
+                    next.run(req).await
+                },
+            ))
             .layer(Extension(Seen(seen.clone())));
 
         let base = register_test_server(app);
@@ -2355,20 +2377,59 @@ mod tests {
         assert!(methods.contains(&"REPORT"), "REPORT missing: {methods:?}");
     }
 
-    /// The app password is sent as HTTP Basic auth on the DAV requests.
     #[tokio::test]
-    async fn app_password_used_for_basic_auth() {
-        let (base, _seen) = start_mock_caldav().await;
-        let cfg = test_cfg(&base);
+    async fn custom_https_sends_basic_auth_and_empty_names_select_all() {
+        let (base, seen) = start_mock_caldav().await;
+        let mut cfg = test_cfg(&base.replace("http://", "https://"));
+        cfg.calendar_names.clear();
         let client = CalDavClient::new(
             cfg.username.clone(),
             cfg.app_password.clone(),
             Duration::from_secs(5),
         );
         let now = Utc.with_ymd_and_hms(2026, 10, 18, 0, 0, 0).unwrap();
-        let _ = fetch_calendar(&client, &cfg, now).await.expect("fetch ok");
-        // (The mock server accepts any auth; the assertion is that the flow
-        // completes with the password configured.)
+        let (_, names) = fetch_calendar_with_names(&client, &cfg, now).await.unwrap();
+        assert_eq!(
+            names.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+            ["Personal", "Work"]
+        );
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(method, _)| method == "REPORT")
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_foreign_location_before_authentication() {
+        use axum::{response::Redirect, routing::get, Router};
+        async fn foreign_request() {
+            panic!("foreign server contacted")
+        }
+        let foreign = register_test_server(Router::new().fallback(foreign_request));
+        let base = register_test_server(Router::new().route(
+            "/.well-known/caldav",
+            get(move || async move { Redirect::temporary(&foreign) }),
+        ));
+        let cfg = test_cfg(&base);
+        let client = CalDavClient::new(cfg.username, cfg.app_password, Duration::from_secs(5));
+        assert!(client
+            .discover_principal(&base)
+            .await
+            .unwrap_err()
+            .contains("untrusted"));
+        for href in [
+            "//other.test/home",
+            "https://dav.test:8443/",
+            "http://dav.test/",
+            "https://user@dav.test/",
+            "https://caldav.icloud.com/",
+        ] {
+            assert!(resolve_url("https://dav.test/", href).is_err());
+        }
     }
 
     // --- Cache / refresh-interval behaviour --------------------------------
@@ -3134,8 +3195,8 @@ news_refresh_secs = 900
             ("/dav/home/", "https://dav.example.test/dav/home/"),
             ("../../home/", "https://dav.example.test/dav/home/"),
             (
-                "https://other.example.test/home/",
-                "https://other.example.test/home/",
+                "https://dav.example.test/home/",
+                "https://dav.example.test/home/",
             ),
         ] {
             assert_eq!(resolve_url(base, href).unwrap(), expected);
