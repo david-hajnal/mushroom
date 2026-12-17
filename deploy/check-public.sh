@@ -12,9 +12,16 @@ unset DOCKER_CONTEXT
 export DOCKER_CONFIG="$config"
 # A nonempty auth map suppresses automatic discovery of system credential helpers.
 printf '%s\n' '{"auths":{"unused.invalid":{}}}' > "$config/config.json"
+# Classic Docker stores only the platform just pulled under this tag.
+# Multi-platform stores need an explicit selection during inspection.
+inspect_help=$(docker image inspect --help)
 for arch in arm64 amd64; do
   docker pull --platform "linux/$arch" "$image"
-  docker image inspect --platform "linux/$arch" "$image" |
+  if [[ "$inspect_help" == *--platform* ]]; then
+    docker image inspect --platform "linux/$arch" "$image"
+  else
+    docker image inspect "$image"
+  fi |
     jq -e --arg arch "$arch" --arg version "$version" --arg rev "$revision" '
     .[0] | .Os == "linux" and .Architecture == $arch and
     (.Config.Labels | .["io.hass.type"] == "app" and
