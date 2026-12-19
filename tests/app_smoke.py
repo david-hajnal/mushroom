@@ -38,6 +38,9 @@ class Core(http.server.BaseHTTPRequestHandler):
                 "state": "45", "entity_id": entity, "last_updated": now.isoformat(),
                 "attributes": {"latitude": 10, "private": "test-only"}
             }
+        elif self.path == "/core/api/states/light.fixture":
+            response = {"entity_id": "light.fixture", "state": "on", "last_updated": now.isoformat(),
+                        "attributes": {"brightness": 128}}
         else:
             assert self.path.startswith("/core/api/history/period/")
             assert "filter_entity_id=sensor.example_co2" in self.path
@@ -75,6 +78,13 @@ def check(path, containers):
     options["caldav_password"] = "mock-password"
     options["open_meteo"] = False
     options["home_assistant"]["enabled"] = True
+    for field in ("living_temperature", "living_humidity", "co2", "air_quality",
+                  "second_room_temperature", "second_room_humidity"):
+        options["home_assistant"][field] = "sensor.example_" + field
+    options["home_assistant"].update(enabled_groups=["lighting"], devices=[
+        dict(group="lighting", label="Lamp", entity_id="light.fixture"),
+        dict(group="electricity", label="Meter", entity_id="sensor.fixture_power", measurement="power"),
+    ])
     (path / "options.json").write_text(json.dumps(options))
 
     proxy = docker("run", "-d", *PEER, "--network-alias", "supervisor", PYTHON, "python", "-c", MOCK)
@@ -98,6 +108,8 @@ def check(path, containers):
     home = data["home_assistant"]
     assert home["history_outcome"] == "success" and not home["pending"]
     assert "forecast" not in data["enabled"] and "co2" in home["enabled"]
+    assert len(home["devices"]) == 1 and home["devices"][0]["reading"]["value"] == "On · 50%"
+    assert "light.fixture" not in body
     bars = home["history"]
     assert len(bars) in (3, 4) and all(bar["ppm"] == 820 for bar in bars)
     assert all(b["time"] - a["time"] == 300 for a, b in zip(bars, bars[1:]))

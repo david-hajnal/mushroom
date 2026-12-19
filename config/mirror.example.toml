@@ -100,19 +100,22 @@ base_url = "https://futar.bkk.hu/api/query/v1/ws/otp/api/where/"
 
 # Standalone only. Supply MIRROR_HA_TOKEN in the environment.
 [home_assistant]
+# See HA_DEVICES.md for discovery and per-period visibility.
+enabled_groups = []
+devices = []
 url = "https://homeassistant.local:8123" # Use the actual Core origin
 enabled = false
 refresh_secs = 60
 stale_secs = 1800
 history_hours = 24
-living_temperature = "sensor.example_living_temperature"
-living_humidity = "sensor.example_living_humidity"
-co2 = "sensor.example_co2"
-air_quality = "sensor.example_air_quality"
-second_room_temperature = "sensor.example_second_room_temperature"
-second_room_humidity = "sensor.example_second_room_humidity"
+living_temperature = ""
+living_humidity = ""
+co2 = ""
+air_quality = ""
+second_room_temperature = ""
+second_room_humidity = ""
 energy_enabled = false
-power = "sensor.example_power"
-energy = "sensor.example_energy"
+power = ""
+energy = ""
 weather_enabled = false
-weather = "weather.home"
+weather = ""

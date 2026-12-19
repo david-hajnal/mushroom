@@ -1,0 +1,14 @@
+{# Paste into Home Assistant Developer Tools → Template. Keep false for sharing. #}
+{%- set show_ids = false -%}
+{%- set classes = ['temperature','humidity','carbon_dioxide','pm1','pm25','pm10','aqi','volatile_organic_compounds','volatile_organic_compounds_parts','power','energy','battery','voltage','current','connectivity','problem'] -%}
+{%- set keywords = 'purifier|air_quality|co2|(^|[._])ups([_]|$)|battery|cpu|memory|disk|uptime|network|latency|power|energy' -%}
+{%- set private = 'latitude|longitude|location|address|gps|geocod|ssid|person|tracker|zone_|_ip$|phone|mobile|tablet|watch_|bluetooth|password|token|secret|camera|speedtest_location' -%}
+{%- set ns = namespace(count=0) -%}
+entity | class | unit | available
+{%- for s in states | sort(attribute='entity_id') if s.domain in ['sensor','binary_sensor','light','fan','switch'] %}
+  {%- set dc = s.attributes.get('device_class') %}
+  {%- if not (s.entity_id | regex_search(private)) and (s.domain in ['light','fan'] or dc in classes or s.entity_id | regex_search(keywords)) %}
+    {%- set ns.count = ns.count + 1 %}
+{{ s.entity_id if show_ids else s.domain ~ ' #' ~ ns.count }} | {{ dc or '-' }} | {{ s.attributes.get('unit_of_measurement') or '-' }} | {{ s.state not in ['unknown','unavailable','',none] }}
+  {%- endif %}
+{%- endfor %}
