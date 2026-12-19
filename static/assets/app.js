@@ -125,7 +125,9 @@ function renderCalendar() {
   renderRuler(dayWindow(state.tz, new Date()), section?.events ?? []);
   renderEvents(section);
   if (section && !section.events.length) {
-    $("events").appendChild(el("p", "calendar-empty", "No events in visible calendars."));
+    const note = el("p", "calendar-empty");
+    providerMessage(note, "calendar", "No events in visible calendars.");
+    $("events").appendChild(note);
   }
 }
 
@@ -371,25 +373,47 @@ const CONDITION_ICON = {
   99: "wx-thunder",
 };
 
-function renderWeather(section) {
-  if (!section) return;
+function enabled(source, key) {
+  return !!source?.enabled.includes(key);
+}
+
+function message(node, text, loading = false) {
+  node.textContent = text;
+  node.classList.toggle("waiting", loading);
+}
+
+function providerMessage(node, key, empty) {
   const d = state.dashboard;
-  const local = d.home_assistant?.readings.weather;
-  const available = d.providers.forecast !== "unavailable";
+  const waiting = d.pending.includes(key);
+  const failed = d.providers[key] === "unavailable";
+  message(node, waiting ? "Waiting for data" : failed ? "Unavailable" : empty, waiting);
+}
+
+function renderWeather(section) {
+  const d = state.dashboard;
+  const home = d.home_assistant;
+  const local = home?.readings.weather;
+  const available = enabled(d, "forecast") && d.providers.forecast !== "unavailable";
   const useLocal = local && (local.status === "fresh" || !available);
-  const temp = useLocal ? Number(local.value) : available ? section.temperature_c : null;
-  $("wx-temp").textContent =
-    Number.isFinite(temp) ? temp.toFixed(1) : "--";
+  $("temperature").hidden = !useLocal && !available;
   $("wx-icon").hidden = !!useLocal || !available;
-  const icon = CONDITION_ICON[section.condition_code] ?? "wx-unknown";
-  $("wx-icon").src = `assets/icons/${icon}.svg`;
-  const condition = useLocal ? local.condition.replaceAll("-", " ") : CONDITION_TEXT[section.condition_code] ?? "—";
-  const stale = (useLocal ? local.status : d.providers.forecast) === "stale";
-  $("wx-condition").textContent = condition + (stale ? " · stale" : "");
-  $("wx-pressure").textContent =
-    available && Number.isFinite(section.pressure_hpa) ? `${section.pressure_hpa} hPa` : "-- hPa";
-  $("wx-aqi").textContent =
-    d.providers.aqi !== "unavailable" ? `AQI ${section.european_aqi}${d.providers.aqi === "stale" ? " · stale" : ""}` : "AQI --";
+  if (useLocal || available) {
+    $("wx-temp").textContent = Number(useLocal ? local.value : section.temperature_c).toFixed(1);
+    const icon = CONDITION_ICON[section.condition_code] ?? "wx-unknown";
+    $("wx-icon").src = `assets/icons/${icon}.svg`;
+    const condition = useLocal ? local.condition.replaceAll("-", " ") : CONDITION_TEXT[section.condition_code] ?? "—";
+    const stale = (useLocal ? local.status : d.providers.forecast) === "stale";
+    message($("wx-condition"), condition + (stale ? " · stale" : ""));
+  } else {
+    const waiting = d.pending.includes("forecast") || home?.pending.includes("weather");
+    message($("wx-condition"), waiting ? "Waiting for data" : "Weather unavailable", !!waiting);
+  }
+  $("wx-pressure").hidden = !enabled(d, "forecast") || (!available && !useLocal);
+  $("wx-dot").hidden = $("wx-pressure").hidden || !enabled(d, "aqi");
+  $("wx-aqi").hidden = !enabled(d, "aqi");
+  providerMessage($("wx-pressure"), "forecast", `${section.pressure_hpa} hPa${d.providers.forecast === "stale" ? " · stale" : ""}`);
+  providerMessage($("wx-aqi"), "aqi", `AQI ${section.european_aqi}${d.providers.aqi === "stale" ? " · stale" : ""}`);
+  if (d.providers.aqi === "unavailable") $("wx-aqi").textContent = "AQI · " + $("wx-aqi").textContent;
 }
 
 /* ------------------------------------------------------------------ *
@@ -687,20 +711,25 @@ function co2Color(ppm) {
 
 function drawHistory(home) {
   const canvas = $("co2-chart");
-  const points = home.history;
+  const end = Math.floor(Date.now() / 300000) * 300;
+  const points = home.history.filter(p => p.time >= end - home.history_hours * 3600 && p.time < end);
   const enough = points.length > 1;
   $("history-axis").hidden = !enough;
   canvas.hidden = !enough;
-  $("history-caption").textContent = enough
-    ? `Past ${home.history_hours}h${home.history_status === "stale" ? " · stale" : ""}`
-    : "History unavailable";
-  if (!enough) return;
+  $("history-caption").textContent = `Past ${home.history_hours}h${home.history_status === "stale" ? " · stale" : ""}`;
+  $("history-message").hidden = enough;
+  if (!enough) {
+    const waiting = !points.length && home.history_outcome === "loading";
+    const failed = home.history_outcome === "failed";
+    message($("history-message"), waiting ? "Waiting for data" :
+      failed ? "History unavailable" : "Insufficient history", waiting);
+    return;
+  }
   const step = 5;
   canvas.width = home.history_hours * 12 * step;
   canvas.height = 120;
   const ctx = canvas.getContext("2d");
   const max = Math.max(1600, ...points.map((p) => p.ppm));
-  const end = Math.floor(Date.now() / 300000) * 300;
   const axis = $("history-axis");
   clear(axis);
   for (const fraction of [0, 0.25, 0.5, 0.75, 1]) {
@@ -721,38 +750,49 @@ function drawHistory(home) {
 
 function renderIndoor(home, visible) {
   const readings = home?.readings ?? {};
-  const measurement = (key, digits) => {
+  const measurement = (key, digits, label = "", className = "") => {
+    const node = el("strong", className);
+    node.hidden = !enabled(home, key);
     const r = readings[key];
-    if (!r) return "—";
-    const value = digits == null ? r.value : Number(r.value).toFixed(digits);
-    const space = r.unit && !["°C", "%"].includes(r.unit) ? " " : "";
-    return `${value}${space}${r.unit}${r.status === "stale" ? " · stale" : ""}`;
+    if (!r) {
+      const waiting = home?.pending.includes(key);
+      const name = key.endsWith("_humidity") ? "Humidity · " :
+        key.endsWith("_temperature") ? "Temperature · " : label;
+      message(node, name + (waiting ? "Waiting for data" : "Unavailable"), !!waiting);
+      node.classList.toggle("missing", true);
+    } else {
+      const value = digits == null ? r.value : Number(r.value).toFixed(digits);
+      const space = r.unit && !["°C", "%"].includes(r.unit) ? " " : "";
+      node.textContent = `${label}${value}${space}${r.unit}${r.status === "stale" ? " · stale" : ""}`;
+    }
+    return node;
   };
   const rooms = $("rooms");
   clear(rooms);
   for (const [prefix, label] of [["living", "Living Room"], ["second_room", "Second room"]]) {
+    if (!enabled(home, prefix + "_temperature") && !enabled(home, prefix + "_humidity")) continue;
     const room = el("div", "room");
     room.append(el("span", "room-label", label),
-      el("strong", null, measurement(prefix + "_temperature", 1)),
-      el("strong", "humidity", measurement(prefix + "_humidity", 0)));
+      measurement(prefix + "_temperature", 1),
+      measurement(prefix + "_humidity", 0, "", "humidity"));
     rooms.appendChild(room);
   }
   const climate = visible.has("climate");
-  const history = visible.has("history") && home?.history_hours > 0;
-  rooms.hidden = !climate;
-  $("air").hidden = !history && !climate;
-  $("co2").textContent = `CO₂  ${measurement("co2", 0)}`;
+  const history = visible.has("history") && enabled(home, "co2") && home.history_hours > 0;
+  rooms.hidden = !climate || !rooms.childElementCount;
+  $("co2").hidden = !(history || (climate && enabled(home, "co2")));
+  $("co2").replaceChildren(measurement("co2", 0, "CO₂  "));
   $("co2").style.color = readings.co2 ? co2Color(+readings.co2.value) : "";
-  $("air-quality").textContent = climate && readings.air_quality
-    ? `Air quality · ${measurement("air_quality")}` : "";
-  $("history-caption").hidden = !history;
-  $("co2-chart").hidden = !history;
-  $("history-axis").hidden = !history;
+  $("air-quality").hidden = !climate || !enabled(home, "air_quality");
+  $("air-quality").replaceChildren(measurement("air_quality", null, "Air quality · "));
+  $("air").hidden = $("co2").hidden && $("air-quality").hidden;
+  for (const id of ["history-caption", "co2-chart", "history-axis", "history-message"]) $(id).hidden = !history;
   if (history) drawHistory(home);
-  const energy = visible.has("energy") && !!(readings.energy || readings.power);
+  const energy = visible.has("energy") && (enabled(home, "energy") || enabled(home, "power"));
   $("energy").hidden = !energy;
-  $("energy").textContent = energy ? `Power ${measurement("power")}  ·  Energy ${measurement("energy")}  ·  Experimental` : "";
-  $("indoor").hidden = !home || !(history || climate || energy);
+  $("energy").replaceChildren(measurement("power", null, "Power "), "  ",
+    measurement("energy", null, "Energy "), " · Experimental");
+  $("indoor").hidden = rooms.hidden && $("air").hidden && !energy;
 }
 
 function renderPresentation(d) {
@@ -760,17 +800,18 @@ function renderPresentation(d) {
   document.body.dataset.period = period.name;
   const visible = new Set(period.sections);
   for (const name of ["calendar", "transit", "news"]) {
-    $(name).hidden = !visible.has(name) || d[name].status === "unavailable";
+    $(name).hidden = !visible.has(name) || !enabled(d, name);
     $(name).classList.toggle("stale", d[name].status === "stale");
   }
   $("calendar-menu").hidden = $("calendar").hidden;
-  $("weather-glance").hidden = !visible.has("weather") && !(visible.has("forecast") && d.forecast);
-  $("current-weather").hidden = !visible.has("weather");
-  $("forecast").hidden = !visible.has("forecast") || !d.forecast;
-  if (d.forecast) {
-    const f = d.forecast;
-    $("forecast").textContent = `${fmtDay(state.tz, new Date(f.date + "T12:00Z"))}  ${Math.round(f.low)}° / ${Math.round(f.high)}°`;
-  }
+  $("current-weather").hidden = !visible.has("weather") ||
+    !(enabled(d, "forecast") || enabled(d.home_assistant, "weather"));
+  $("forecast").hidden = !visible.has("forecast") || !enabled(d, "forecast");
+  $("weather-glance").hidden = $("current-weather").hidden && $("forecast").hidden;
+  const f = d.forecast;
+  providerMessage($("forecast"), "forecast", f
+    ? `${fmtDay(state.tz, new Date(f.date + "T12:00Z"))}  ${Math.round(f.low)}° / ${Math.round(f.high)}°${d.providers.forecast === "stale" ? " · stale" : ""}`
+    : "No forecast");
   renderIndoor(d.home_assistant, visible);
 }
 
@@ -782,7 +823,27 @@ function renderAll() {
   renderCalendar();
   renderCalendarOptions();
   renderTransit(d.transit);
+  $("transit-message").hidden = !!$("transit-hero").childElementCount;
+  providerMessage($("transit-message"), "transit", "No upcoming departures");
+  $("news-message").hidden = !!d.news.items.length;
+  providerMessage($("news-message"), "news", "No headlines");
   if (!$("news").hidden) renderNews(d.news);
+}
+
+function disconnected(d) {
+  if (!d) return;
+  d.pending = [];
+  for (const key of Object.keys(d.providers)) {
+    if (d.providers[key] === "fresh") d.providers[key] = "stale";
+  }
+  for (const key of ["calendar", "transit", "news"]) d[key].status = d.providers[key];
+  const home = d.home_assistant;
+  if (home) {
+    home.pending = [];
+    home.history_outcome = "failed";
+    home.history_status = d.providers.history;
+    for (const reading of Object.values(home.readings)) reading.status = "stale";
+  }
 }
 
 async function fetchDashboard() {
@@ -796,12 +857,12 @@ async function fetchDashboard() {
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
-    if (!data || typeof data !== "object") throw new Error("bad payload");
+    if (!data?.providers || !Array.isArray(data.enabled) || !Array.isArray(data.pending)) throw new Error("bad payload");
     state.dashboard = data;
     state.tz = data.timezone || state.tz;
     state.lastSuccess = Date.now();
     state.error = null;
-    $("connection").textContent = "";
+    message($("connection"), "");
     renderAll();
     renderClock();
     // Fetch after the dashboard has refreshed the calendar discovery cache.
@@ -819,7 +880,9 @@ async function fetchDashboard() {
       if (!calendarChoices().length) $("calendar-options").textContent = "Calendars unavailable. Retrying…";
     }
   } catch (err) {
-    $("connection").textContent = "Offline";
+    message($("connection"), "Offline");
+    disconnected(state.dashboard);
+    renderAll();
     state.error = String(err?.message ?? err);
   } finally {
     clearTimeout(timeout);
@@ -835,6 +898,7 @@ function poll() {
 }
 
 function init() {
+  message($("connection"), "Waiting for data", true);
   initCalendarMenu();
   renderClock();
   scheduleClock();

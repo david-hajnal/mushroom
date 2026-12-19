@@ -41,6 +41,7 @@ class Core(http.server.BaseHTTPRequestHandler):
         else:
             assert self.path.startswith("/core/api/history/period/")
             assert "filter_entity_id=sensor.example_co2" in self.path
+            assert "skip_initial_state" not in self.path
             response = [[
                 {"state": "820", "last_changed": (now-datetime.timedelta(minutes=i)).isoformat()}
                 for i in [8, 16]
@@ -94,7 +95,12 @@ def check(path, containers):
     data = json.loads(body)
     assert data["providers"]["home_assistant"] == "fresh"
     assert data["providers"]["calendar"] == "unavailable"
-    assert len(data["home_assistant"]["history"]) == 2
+    home = data["home_assistant"]
+    assert home["history_outcome"] == "success" and not home["pending"]
+    assert "forecast" not in data["enabled"] and "co2" in home["enabled"]
+    bars = home["history"]
+    assert len(bars) in (3, 4) and all(bar["ppm"] == 820 for bar in bars)
+    assert all(b["time"] - a["time"] == 300 for a, b in zip(bars, bars[1:]))
     assert len(data["home_assistant"]["readings"]) == 6
     assert "fixture-token" not in body and "test-only" not in body
     assert "./assets/style.css" in get("") and "renderIndoor" in get("assets/app.js")

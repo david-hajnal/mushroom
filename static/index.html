@@ -25,16 +25,16 @@
           <span class="sys" id="connection"></span>
         </div>
       </div>
-      <div class="hud-right" id="weather-glance">
+      <div class="hud-right" id="weather-glance" hidden>
         <div id="current-weather">
-          <div class="temp">
+          <div class="temp" id="temperature">
             <img id="wx-icon" src="assets/icons/wx-unknown.svg" alt="" aria-hidden="true">
             <span id="wx-temp">--</span><span class="unit">°C</span>
           </div>
           <div class="wx-condition" id="wx-condition">—</div>
           <div class="wx-extra">
             <span id="wx-pressure">-- hPa</span>
-            <span class="dot" aria-hidden="true">•</span>
+            <span id="wx-dot" class="dot" aria-hidden="true">•</span>
             <span id="wx-aqi">AQI --</span>
           </div>
         </div>
@@ -50,6 +50,7 @@
           <span id="air-quality"></span>
           <span id="history-caption"></span>
         </div>
+        <div id="history-message" hidden></div>
         <canvas id="co2-chart" aria-label="CO₂ in ppm, five-minute averages" hidden></canvas>
         <div id="history-axis" hidden></div>
       </div>
@@ -81,18 +82,20 @@
 
     <!-- 4. Transit -->
     <section class="transit" id="transit" hidden aria-label="Transit departures">
+      <div id="transit-message" hidden></div>
       <div class="transit-hero" id="transit-hero"></div>
       <div class="transit-secondary" id="transit-secondary"></div>
     </section>
 
     <!-- 5. News + device footer -->
     <footer class="news" id="news" hidden aria-label="News">
+      <div id="news-message" hidden></div>
       <div class="news-ticker">
         <div class="news-ticker-track" id="news-track"></div>
       </div>
       <div class="device-bar">
         <span id="device-left">MAGIC MIRROR</span>
-        <span id="device-right">v0.1.2</span>
+        <span id="device-right">v0.1.3</span>
       </div>
     </footer>
   </main>
