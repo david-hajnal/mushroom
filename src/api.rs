@@ -16,6 +16,8 @@ pub enum Status {
 /// The combined dashboard payload returned by `GET /api/v1/dashboard`.
 #[derive(Debug, Serialize)]
 pub struct Dashboard {
+    pub enabled: Vec<&'static str>,
+    pub pending: Vec<&'static str>,
     pub periods: Vec<crate::config::Period>,
     pub home_assistant: Option<crate::home::HomeSection>,
     pub forecast: Option<crate::weather::ForecastDay>,
@@ -167,8 +169,10 @@ pub fn privacy(events: &mut [Event], calendars: &mut [(String, String)], details
     }
 }
 
-async fn providers(state: &AppState, home: Option<&crate::home::HomeSection>) -> ProviderHealth {
-    let meta = state.refresh.read().await;
+fn providers(
+    meta: &crate::refresh::Refresh,
+    home: Option<&crate::home::HomeSection>,
+) -> ProviderHealth {
     let forecast = meta.status("forecast");
     let aqi = meta.status("aqi");
     ProviderHealth {
@@ -195,10 +199,12 @@ async fn indoor(state: &AppState) -> Option<crate::home::HomeSection> {
 pub async fn dashboard(State(state): State<Arc<AppState>>) -> Json<Dashboard> {
     let cfg = &state.config;
     let now = now_utc();
+    // Workers publish status after writing data. Read it first so a cold
+    // snapshot cannot acquire a fresh status while we assemble the response.
+    let meta = state.refresh.read().await.clone();
     let snap = state.snapshot().await;
     let home_assistant = indoor(&state).await;
-    let providers = providers(&state, home_assistant.as_ref()).await;
-    let meta = state.refresh.read().await;
+    let providers = providers(&meta, home_assistant.as_ref());
     let (current, aqi) = snap
         .weather
         .map(|w| (w.forecast, w.aqi))
@@ -245,7 +251,24 @@ pub async fn dashboard(State(state): State<Arc<AppState>>) -> Json<Dashboard> {
     );
     transit.updated_at = meta.timestamp("transit");
     let news = crate::news::build_news_section(meta.timestamp("news"), providers.news, snap.news);
+    let enabled: Vec<_> = [
+        ("calendar", cfg.calendar.enabled),
+        ("transit", cfg.transit.enabled),
+        ("news", !cfg.news.feeds.is_empty()),
+        ("forecast", cfg.open_meteo),
+        ("aqi", cfg.open_meteo),
+    ]
+    .into_iter()
+    .filter_map(|(key, on)| on.then_some(key))
+    .collect();
+    let pending = enabled
+        .iter()
+        .copied()
+        .filter(|key| !meta.status.contains_key(key))
+        .collect();
     Json(Dashboard {
+        enabled,
+        pending,
         generated_at: now,
         timezone: cfg.display.timezone.clone(),
         periods: cfg.display.periods.clone(),
@@ -256,15 +279,16 @@ pub async fn dashboard(State(state): State<Arc<AppState>>) -> Json<Dashboard> {
         forecast,
         home_assistant,
         providers,
-        last_success: snap.updated,
+        last_success: meta.updated,
     })
 }
 
 pub async fn health(State(state): State<Arc<AppState>>) -> Json<Health> {
     let home = indoor(&state).await;
+    let meta = state.refresh.read().await;
     Json(Health {
         status: "ok".into(),
-        providers: providers(&state, home.as_ref()).await,
+        providers: providers(&meta, home.as_ref()),
     })
 }
 
@@ -277,6 +301,42 @@ pub async fn calendars(State(state): State<Arc<AppState>>) -> Json<Vec<(String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn pending_is_distinct_from_disabled_failed_and_successfully_empty() {
+        let mut cfg = crate::config::Config {
+            snapshot_path: String::new(),
+            open_meteo: false,
+            ..Default::default()
+        };
+        cfg.calendar.enabled = true;
+        cfg.transit.enabled = true;
+        let state = AppState::new(cfg).await;
+        let cold = dashboard(State(state.clone())).await.0;
+        assert!(cold.pending.contains(&"calendar") && cold.pending.contains(&"transit"));
+        assert!(!cold.enabled.contains(&"forecast"));
+        state.calendar.seed(vec![]).await;
+        {
+            let mut meta = state.refresh.write().await;
+            meta.status.insert("calendar", Status::Fresh);
+            meta.status.insert("transit", Status::Unavailable);
+        }
+        let partial = dashboard(State(state.clone())).await.0;
+        assert!(!partial.pending.contains(&"calendar") && !partial.pending.contains(&"transit"));
+        assert_eq!(partial.calendar.status, Status::Fresh);
+        assert!(partial.calendar.events.is_empty());
+        assert_eq!(partial.transit.status, Status::Unavailable);
+        state.transit.seed(vec![]).await;
+        state
+            .refresh
+            .write()
+            .await
+            .status
+            .insert("transit", Status::Fresh);
+        let recovered = dashboard(State(state)).await.0;
+        assert_eq!(recovered.transit.status, Status::Fresh);
+        assert!(recovered.transit.departures.is_empty());
+    }
+
     #[test]
     fn privacy_handles_cached_and_live_calendars() {
         let event = Event {

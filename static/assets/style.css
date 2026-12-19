@@ -953,3 +953,28 @@ body[data-period="night"] .mirror { opacity: 0.46; }
   .event:nth-child(n+2) { display: none; }
   #co2-chart { height: 50px; }
 }
+
+#history-message {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: clamp(55px, 10vh, 156px);
+  background: var(--panel);
+}
+#history-message, #transit-message, #news-message, .waiting, .room strong.missing, #co2 .missing {
+  font: 400 clamp(.75rem, 1.6vmin, 1rem)/1.4 var(--font-display);
+  color: var(--muted);
+}
+.waiting::before {
+  content: "";
+  display: inline-block;
+  width: .75em;
+  height: .75em;
+  margin-right: .4em;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: waiting-spin 1s linear infinite;
+}
+@keyframes waiting-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .waiting::before { animation: none; } }

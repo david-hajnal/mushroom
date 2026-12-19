@@ -15,7 +15,7 @@ use crate::{
     weather::WeatherCache,
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Refresh {
     pub status: BTreeMap<&'static str, Status>,
     pub updated: BTreeMap<String, String>,

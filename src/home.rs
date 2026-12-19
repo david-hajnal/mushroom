@@ -34,6 +34,10 @@ pub struct Snapshot {
     sources: BTreeMap<String, String>,
     readings: BTreeMap<String, Reading>,
     updated_at: Option<DateTime<Utc>>,
+    #[serde(skip)]
+    attempted: std::collections::BTreeSet<String>,
+    #[serde(skip)]
+    history_outcome: HistoryOutcome,
     history: Vec<Point>,
     history_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -48,6 +52,9 @@ pub struct HomeSection {
     pub history: Vec<Point>,
     pub history_hours: i64,
     pub history_status: Status,
+    pub history_outcome: HistoryOutcome,
+    pub enabled: Vec<&'static str>,
+    pub pending: Vec<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -128,23 +135,51 @@ struct Change {
 }
 
 fn aggregate(changes: Vec<Change>, start: i64, end: i64) -> Vec<Point> {
-    let mut buckets = BTreeMap::new();
+    // Recorder reports transitions. Weight only known seconds within this response.
+    let mut states = BTreeMap::new();
     for change in changes {
         let t = change.last_changed.timestamp();
-        let Ok(value) = change.state.parse::<f64>() else {
-            continue;
-        };
-        if !(start..end).contains(&t) || !value.is_finite() || value <= 0. {
-            continue;
+        if t < end {
+            states.insert(
+                t,
+                change
+                    .state
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.),
+            );
         }
-        let (mean, n) = buckets.entry(t.div_euclid(300) * 300).or_insert((0., 0u32));
-        *n += 1;
-        *mean += (value - *mean) / f64::from(*n);
+    }
+    let mut buckets = BTreeMap::new();
+    let mut iter = states.into_iter().peekable();
+    while let Some((t, value)) = iter.next() {
+        let Some(ppm) = value else { continue };
+        let until = iter.peek().map_or(end, |(t, _)| *t);
+        let mut cursor = t.max(start);
+        while cursor < until {
+            let time = cursor.div_euclid(300) * 300;
+            let next = until.min(time + 300);
+            let seconds = (next - cursor) as f64;
+            let (mean, duration) = buckets.entry(time).or_insert((0., 0.));
+            *duration += seconds;
+            *mean += (ppm - *mean) * (seconds / *duration);
+            cursor = next;
+        }
     }
     buckets
         .into_iter()
         .map(|(time, (ppm, _))| Point { time, ppm })
         .collect()
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryOutcome {
+    #[default]
+    Loading,
+    Success,
+    Empty,
+    Failed,
 }
 
 async fn get<T: serde::de::DeserializeOwned>(
@@ -173,6 +208,7 @@ fn failure(key: &str, e: &FetchError) {
         FetchError::Http { status, .. } => status.as_str(),
         FetchError::Network(e) if e.is_timeout() => "timeout",
         FetchError::Network(_) => "network",
+        FetchError::Other(reason) if reason == "response too large" => "response_too_large",
         _ => "invalid_response",
     };
     eprintln!("provider=home_assistant field={key} error={reason}");
@@ -181,7 +217,6 @@ fn failure(key: &str, e: &FetchError) {
 #[derive(Default)]
 pub struct HomeCache {
     snapshot: RwLock<Option<Snapshot>>,
-    history_failed: RwLock<bool>,
 }
 
 impl HomeCache {
@@ -205,7 +240,7 @@ impl HomeCache {
                 }
             }
         }
-        *self.history_failed.write().await = true;
+
         *self.snapshot.write().await = Some(clean);
     }
 
@@ -255,6 +290,7 @@ impl HomeCache {
                 let mut guard = self.snapshot.write().await;
                 let snap = guard.get_or_insert_with(Snapshot::default);
                 snap.sources.insert(key.into(), id.into());
+                snap.attempted.insert(key.into());
                 if let Some(mut reading) = value {
                     reading.status = status;
                     snap.readings.insert(key.into(), reading);
@@ -281,6 +317,7 @@ impl HomeCache {
             .read()
             .await
             .as_ref()
+            .filter(|s| !s.history.is_empty())
             .and_then(|s| s.history_at)
             .map(|t| t.timestamp().div_euclid(300) * 300 - 300)
             .filter(|&t| t < end)
@@ -302,18 +339,53 @@ impl HomeCache {
                 ("end_time", &stamp(end)),
                 ("minimal_response", "1"),
                 ("no_attributes", "1"),
-                ("skip_initial_state", "1"),
             ]);
-        let groups: Vec<Vec<Change>> = get(req, cfg, 2 * 1024 * 1024).await?;
+        let groups: Vec<Vec<Change>> = match get(req, cfg, 2 * 1024 * 1024).await {
+            Ok(groups) => groups,
+            Err(e) => {
+                let mut guard = self.snapshot.write().await;
+                let snap = guard.get_or_insert_with(Snapshot::default);
+                snap.history_outcome = HistoryOutcome::Failed;
+                let cached = snap
+                    .history
+                    .iter()
+                    .filter(|p| (cutoff..end).contains(&p.time))
+                    .count();
+                eprintln!("provider=history outcome=failed cached={cached}");
+                return Err(e);
+            }
+        };
         let points = aggregate(groups.into_iter().next().unwrap_or_default(), start, end);
         let mut guard = self.snapshot.write().await;
         let snap = guard.get_or_insert_with(Snapshot::default);
         snap.sources.insert("co2".into(), cfg.co2.clone());
-        // Preserve the last closed bucket when Recorder has no newer data.
-        snap.history
-            .retain(|p| p.time >= cutoff && (p.time < start || points.is_empty()));
-        snap.history.extend(points);
-        snap.history_at = Some(now);
+        let count = points.len();
+        let mut merged: BTreeMap<_, _> = snap
+            .history
+            .drain(..)
+            .filter(|p| (cutoff..end).contains(&p.time))
+            .map(|p| (p.time, p))
+            .collect();
+        for p in points {
+            merged.insert(p.time, p);
+        }
+        snap.history = merged.into_values().collect();
+        let outcome = if count == 0 {
+            HistoryOutcome::Empty
+        } else {
+            snap.history_at = Some(now);
+            HistoryOutcome::Success
+        };
+        snap.history_outcome = outcome;
+        let total = snap.history.len();
+        let chart = match total {
+            0 => "no_samples",
+            1 => "insufficient",
+            _ => "ready",
+        };
+        eprintln!(
+            "provider=history outcome={outcome:?} received={count} points={total} chart={chart}"
+        );
         snap.history_hours = cfg.history_hours;
         Ok(())
     }
@@ -325,9 +397,7 @@ impl HomeCache {
         let mut retry = retry_policy();
         loop {
             if !retry.in_cooldown() {
-                let result = self.history(client, cfg, Utc::now()).await;
-                *self.history_failed.write().await = result.is_err();
-                match result {
+                match self.history(client, cfg, Utc::now()).await {
                     Ok(()) => retry.record_success(),
                     Err(e) => {
                         failure("history", &e);
@@ -358,9 +428,14 @@ impl HomeCache {
         let cutoff = now.timestamp().div_euclid(300) * 300 - cfg.history_hours * 3600;
         snap.history
             .retain(|p| p.time >= cutoff && p.time <= now.timestamp());
+        let history_outcome = snap.history_outcome;
         let history_status = if snap.history.is_empty() {
             Status::Unavailable
-        } else if *self.history_failed.read().await
+        } else if history_outcome != HistoryOutcome::Success
+            || snap
+                .history
+                .last()
+                .is_some_and(|p| now.timestamp() - p.time > 900)
             || snap
                 .history_at
                 .is_none_or(|t| (now - t).num_seconds() > 600)
@@ -369,7 +444,16 @@ impl HomeCache {
         } else {
             Status::Fresh
         };
+        let enabled: Vec<_> = cfg.entities().map(|(key, _)| key).collect();
+        let pending = enabled
+            .iter()
+            .copied()
+            .filter(|key| !snap.attempted.contains(*key) && !snap.readings.contains_key(*key))
+            .collect();
         HomeSection {
+            enabled,
+            pending,
+            history_outcome,
             status,
             updated_at: snap.updated_at,
             readings: snap.readings,
@@ -499,6 +583,7 @@ mod tests {
                 assert_eq!(req.headers()["authorization"], "Bearer fixture");
                 let query = req.uri().query().unwrap();
                 assert!(query.contains(&format!("filter_entity_id={id}&")));
+                assert!(!query.contains("skip_initial_state"));
                 assert!(query.contains("minimal_response=1&no_attributes=1"));
                 axum::Json(json!([[
                     {"last_changed":"2026-10-25T00:01:00Z","state":"900"},
@@ -523,8 +608,8 @@ mod tests {
             .unwrap();
         let h = cache.build_home_section(&cfg, now).await;
         assert_eq!(h.history_status, Status::Fresh);
-        assert_eq!(h.history.len(), 2);
-        assert_eq!(h.history[0].ppm, 1000.);
+        assert_eq!(h.history.len(), 13);
+        assert!((h.history[0].ppm - (900. + 200. / 240.)).abs() < 0.001);
         assert_eq!(h.history[1].time - h.history[0].time, 3600);
         let changed = HomeConfig {
             co2: cfg.living_temperature.clone(),
@@ -539,5 +624,94 @@ mod tests {
             .await
             .history
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_restart_overlap_empty_failure_and_recovery() {
+        use axum::http::StatusCode;
+        use std::collections::VecDeque;
+        let now = DateTime::from_timestamp(1800000000, 0).unwrap();
+        let change = |offset: i64, state: &str| json!({"last_changed":now+chrono::Duration::seconds(offset),"state":state});
+        let responses = std::sync::Arc::new(std::sync::Mutex::new(VecDeque::from([
+            Some(json!([])),
+            Some(json!([[change(-300, "800")]])),
+            Some(json!([[change(0, "900")]])),
+            Some(json!([[change(0, "950")]])),
+            Some(json!([[]])),
+            None,
+            Some(json!([[change(300, "unavailable"), change(900, "1000")]])),
+        ])));
+        let app = Router::new().route(
+            "/api/history/period/{time}",
+            route(move || async move {
+                responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap()
+                    .map(axum::Json)
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = HomeConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let cache = HomeCache::default();
+        let cold = cache.build_home_section(&cfg, now).await;
+        assert_eq!(cold.pending, cold.enabled);
+        assert_eq!(cold.history_outcome, HistoryOutcome::Loading);
+        cache.history(&client, &cfg, now).await.unwrap();
+        assert_eq!(
+            cache.build_home_section(&cfg, now).await.history_outcome,
+            HistoryOutcome::Empty
+        );
+        cache.history(&client, &cfg, now).await.unwrap();
+        assert_eq!(cache.build_home_section(&cfg, now).await.history.len(), 1);
+        let later = now + chrono::Duration::minutes(5);
+        for expected in [900., 950.] {
+            cache.history(&client, &cfg, later).await.unwrap();
+            let h = cache.build_home_section(&cfg, later).await;
+            assert_eq!(h.history.len(), 2);
+            assert_eq!(h.history[1].ppm, expected);
+        }
+        let restored = HomeCache::default();
+        restored.seed(cache.last_good().await.unwrap(), &cfg).await;
+        assert_eq!(
+            restored
+                .build_home_section(&cfg, later)
+                .await
+                .history_status,
+            Status::Stale
+        );
+        let end = now + chrono::Duration::minutes(20);
+        for success in [true, false] {
+            assert_eq!(restored.history(&client, &cfg, end).await.is_ok(), success);
+            let h = restored.build_home_section(&cfg, end).await;
+            assert_eq!(h.history.len(), 2);
+            assert_eq!(h.history_status, Status::Stale);
+            assert_eq!(restored.last_good().await.unwrap().history_at, Some(later));
+        }
+        restored.history(&client, &cfg, end).await.unwrap();
+        let h = restored.build_home_section(&cfg, end).await;
+        assert_eq!(h.history.len(), 3);
+        assert_eq!(h.history_status, Status::Fresh);
+    }
+
+    #[test]
+    fn stable_initial_state_covers_window_only_until_unknown() {
+        let changes = [(-60, "820"), (7200, "unknown"), (7500, "unavailable")]
+            .into_iter()
+            .map(|(t, v)| Change {
+                last_changed: DateTime::from_timestamp(t, 0).unwrap(),
+                state: v.into(),
+            })
+            .collect();
+        let points = aggregate(changes, 0, 10800);
+        assert_eq!(points.len(), 24);
+        assert!(points.iter().all(|p| p.ppm == 820. && p.time < 7200));
     }
 }

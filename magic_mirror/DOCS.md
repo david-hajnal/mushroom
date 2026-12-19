@@ -17,13 +17,23 @@ Check for updates and select **Magic Mirror → Install** from the repository. T
 
 Supervisor grants administrator-level Core proxy access. The code only reads configured states and filtered CO₂ history. Keep Ingress authentication enabled and never share session URLs. No MQTT, device, host-network or Docker access is requested.
 
+While providers start, the display shows “Waiting for data”. Failed requests show “Unavailable” or leave cached data visible as stale. An empty calendar or departure list has its own message. A disconnected browser retries automatically.
+
 ## Optional data
 
-- History needs Recorder coverage. Five-minute averages use recorded samples, with gaps left empty. Set `history_hours` from 0 to 48, default 24. Zero disables requests. Reduce the window if the response exceeds 2 MiB.
+- History needs Recorder coverage. Five-minute averages weight recorded states by their duration. Unknown or unavailable intervals contribute no time. A stable state can span multiple bars. The chart needs two bars. During scheduled periods a message explains missing data, and stale bars remain visible within the window. Set `history_hours` from 0 to 48, default 24. Zero disables requests. Reduce the window if the response exceeds 2 MiB.
 - Enable `weather_enabled` with a weather entity for current conditions in the same slot. Open-Meteo supplies forecast, pressure and European AQI. For experimental electricity configure `power` and `energy` first, then enable `energy_enabled`.
 - BKK needs `transit.stops`, optional quoted `routes`, `transit.enabled` and top-level `bkk_key`. The upcoming horizon is `walking_minutes`. Use public RSS/Atom URLs and optional names in `news.feeds`. The default article limit is 12.
 - Enter credentials privately in Supervisor. Protect resolved options, private data and backups. Never share raw logs, snapshots or configuration.
 - Set `display.timezone` and unique local HH:MM starts in `display.periods`. Defaults are morning 07:00, daytime 09:00, evening 18:00 and night 20:00. History appears morning and evening by default. Night dims the page. Section visibility does not restrict backend data access.
+
+## CO₂ chart troubleshooting
+
+Check the configured local period first. By default the chart appears from 07:00 to 09:00 and 18:00 to 20:00. The current reading has a separate request and remains visible during climate periods even when history is disabled.
+
+In 0.1.2 the chart disappeared below two bars. The adapter skipped Recorder’s initial state and counted only changes, so a steady sensor could leave too few bars. A partial response could also erase an overlapping cached bar. An empty response advanced freshness even though no history arrived. Local tests reproduce these conditions. They do not establish which occurred on a particular installation.
+
+In 0.1.3 check the App log for `provider=history` outcomes and counts. An empty response keeps prior bars stale until they leave the window. An explicit unknown state stops accumulation. Recorder cannot distinguish a silent reporting gap from a stable value unless it records a transition. A response over 2 MiB fails without clearing the cache.
 
 ## CalDAV calendars
 

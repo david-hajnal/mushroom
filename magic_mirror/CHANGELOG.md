@@ -1,3 +1,9 @@
+# 0.1.3
+
+- Show loading, empty and unavailable states independently for enabled providers. Keep cached values visible and mark them stale on disconnection.
+- Keep scheduled CO₂ chart space and show the current reading separately. Explain missing or insufficient history.
+- Use time-weighted Recorder states for five-minute bars. Retain cached buckets across partial and empty refreshes and report history outcomes without logging sensor data.
+
 # 0.1.2
 
 - Restore custom HTTPS CalDAV servers. Existing App users must set `calendar.url` explicitly, including for iCloud. Standalone defaults are unchanged.
