@@ -748,6 +748,38 @@ function drawHistory(home) {
   }
 }
 
+const deviceTitles = {
+  indoor: "Indoor", air_quality: "Air quality", electricity: "Electricity",
+  lighting: "Lights", purifier: "Air purifier", ups: "UPS", diagnostics: "Diagnostics",
+};
+
+function renderDevices(devices, visible) {
+  const panel = $("devices");
+  clear(panel);
+  panel.hidden = true;
+  for (const [group, title] of Object.entries(deviceTitles)) {
+    if (!visible.has(group)) continue;
+    const items = devices.filter(d => d.group === group);
+    if (!items.length) continue;
+    const row = el("div", "device-row");
+    row.append(el("span", "room-label", title));
+    for (const { label, reading, status, pending } of items) {
+      let text = pending ? "Waiting for data" : "Unavailable";
+      if (reading && status !== "unavailable") {
+        const { value, unit } = reading;
+        const number = Number(value);
+        const display = Number.isFinite(number) ? String(+number.toFixed(unit === "°C" ? 1 : 3)) : value;
+        text = display + (unit && !["°C", "%"].includes(unit) ? " " : "") + unit;
+        if (status === "stale") text += " · stale";
+      }
+      row.append(el("span", null, label + " " + text));
+    }
+    panel.append(row);
+    panel.hidden = false;
+  }
+  return !panel.hidden;
+}
+
 function renderIndoor(home, visible) {
   const readings = home?.readings ?? {};
   const measurement = (key, digits, label = "", className = "") => {
@@ -792,7 +824,8 @@ function renderIndoor(home, visible) {
   $("energy").hidden = !energy;
   $("energy").replaceChildren(measurement("power", null, "Power "), "  ",
     measurement("energy", null, "Energy "), " · Experimental");
-  $("indoor").hidden = rooms.hidden && $("air").hidden && !energy;
+  const devices = renderDevices(home?.devices ?? [], visible);
+  $("indoor").hidden = rooms.hidden && $("air").hidden && !energy && !devices;
 }
 
 function renderPresentation(d) {
@@ -840,6 +873,10 @@ function disconnected(d) {
   const home = d.home_assistant;
   if (home) {
     home.pending = [];
+    for (const device of home.devices ?? []) {
+      device.pending = false;
+      if (device.reading) device.status = device.reading.status = "stale";
+    }
     home.history_outcome = "failed";
     home.history_status = d.providers.history;
     for (const reading of Object.values(home.readings)) reading.status = "stale";

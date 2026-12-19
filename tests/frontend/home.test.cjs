@@ -170,3 +170,34 @@ test("individual HA sensors finish independently and an unconfigured room stays 
   assert.equal(nodes.energy.children[0].textContent, "Power 0 W");
   assert.equal(nodes.energy.children[2].hidden, true);
 });
+
+test("device rows respect periods, preserve text and isolate missing readings", () => {
+  const node = () => ({
+    children: [], append(child) { this.children.push(child); },
+    replaceChildren() { this.children = []; },
+  });
+  const panel = node();
+  context.document = { createElement: node, getElementById: () => panel };
+  const devices = [
+    { group: "lighting", label: "<Lamp>", reading: { value: "On · 50%", unit: "" }, status: "fresh" },
+    { group: "lighting", label: "Desk", status: "unavailable", reading: null },
+    { group: "indoor", label: "Air", reading: { value: "21.567", unit: "°C" }, status: "stale" },
+  ];
+  assert.equal(context.renderDevices(devices, new Set(["lighting"])), true);
+  assert.equal(panel.children.length, 1);
+  assert.deepEqual(panel.children[0].children.map(n => n.textContent), ["Lights", "<Lamp> On · 50%", "Desk Unavailable"]);
+  devices[1].pending = true;
+  context.renderDevices(devices, new Set(["lighting"]));
+  assert.equal(panel.children[0].children[2].textContent, "Desk Waiting for data");
+  const offline = structuredClone(devices);
+  context.disconnected({providers:{}, calendar:{}, transit:{}, news:{}, home_assistant:{devices:offline, readings:{}}});
+  context.renderDevices(offline, new Set(["lighting"]));
+  assert.equal(panel.children[0].children[1].textContent, "<Lamp> On · 50% · stale");
+  assert.equal(panel.children[0].children[2].textContent, "Desk Unavailable");
+  context.renderDevices(devices, new Set(["lighting"]));
+  assert.equal(panel.children[0].children[1].textContent, "<Lamp> On · 50%");
+  context.renderDevices(devices, new Set(["indoor"]));
+  assert.equal(panel.children[0].children[1].textContent, "Air 21.6°C · stale");
+  assert.equal(context.renderDevices([], new Set(["indoor"])), false);
+  assert.equal(panel.children.length, 0);
+});

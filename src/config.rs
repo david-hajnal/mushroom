@@ -78,9 +78,33 @@ fn periods() -> Vec<Period> {
     .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceGroup {
+    Indoor,
+    AirQuality,
+    Electricity,
+    Lighting,
+    Purifier,
+    Ups,
+    Diagnostics,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Device {
+    pub group: DeviceGroup,
+    pub label: String,
+    pub entity_id: String,
+    #[serde(default)]
+    pub measurement: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct HomeConfig {
+    pub enabled_groups: Vec<DeviceGroup>,
+    pub devices: Vec<Device>,
     pub enabled: bool,
     pub url: String,
     #[serde(skip)]
@@ -106,6 +130,8 @@ pub struct HomeConfig {
 impl Default for HomeConfig {
     fn default() -> Self {
         Self {
+            enabled_groups: vec![],
+            devices: vec![],
             enabled: false,
             url: String::new(),
             token: None,
@@ -114,20 +140,96 @@ impl Default for HomeConfig {
             history_hours: 24,
             energy_enabled: false,
             weather_enabled: false,
-            living_temperature: "sensor.example_living_temperature".into(),
-            living_humidity: "sensor.example_living_humidity".into(),
-            co2: "sensor.example_co2".into(),
-            air_quality: "sensor.example_air_quality".into(),
-            second_room_temperature: "sensor.example_second_room_temperature".into(),
-            second_room_humidity: "sensor.example_second_room_humidity".into(),
-            power: "sensor.example_power".into(),
-            energy: "sensor.example_energy".into(),
-            weather: "weather.home".into(),
+            living_temperature: String::new(),
+            living_humidity: String::new(),
+            co2: String::new(),
+            air_quality: String::new(),
+            second_room_temperature: String::new(),
+            second_room_humidity: String::new(),
+            power: String::new(),
+            energy: String::new(),
+            weather: String::new(),
         }
     }
 }
 
 impl HomeConfig {
+    pub fn active_devices(&self) -> impl Iterator<Item = (String, &Device)> {
+        self.devices
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| self.enabled_groups.contains(&d.group))
+            .map(|(i, d)| {
+                (
+                    format!(
+                        "device_{:?}_{i}_{}",
+                        d.group,
+                        d.measurement.as_deref().unwrap_or("auto")
+                    ),
+                    d,
+                )
+            })
+    }
+
+    pub fn targets(&self) -> impl Iterator<Item = (String, &str, Option<&Device>)> {
+        self.entities()
+            .map(|(k, id)| (k.to_owned(), id, None))
+            .chain(
+                self.active_devices()
+                    .map(|(k, d)| (k, d.entity_id.as_str(), Some(d))),
+            )
+    }
+
+    fn validate_devices(&self) -> Result<(), ConfigError> {
+        use DeviceGroup::*;
+        if self.devices.len() > 32 {
+            return Err(ConfigError::new(
+                "home_assistant.devices supports up to 32 entries",
+            ));
+        }
+        let mut ids: std::collections::HashSet<_> = self.entities().map(|(_, id)| id).collect();
+        for (i, d) in self.devices.iter().enumerate() {
+            let (domain, name) = d.entity_id.split_once('.').unwrap_or_default();
+            let allowed = match d.group {
+                Lighting => domain == "light",
+                Purifier => matches!(domain, "fan" | "switch" | "sensor" | "binary_sensor"),
+                Ups | Diagnostics => matches!(domain, "sensor" | "binary_sensor"),
+                _ => domain == "sensor",
+            };
+            let valid_measurement = match d.measurement.as_deref() {
+                None => true,
+                Some("temperature" | "humidity") => matches!(d.group, Indoor | Diagnostics),
+                Some(
+                    "carbon_dioxide"
+                    | "pm1"
+                    | "pm25"
+                    | "pm10"
+                    | "aqi"
+                    | "volatile_organic_compounds"
+                    | "volatile_organic_compounds_parts",
+                ) => d.group == AirQuality,
+                Some("power" | "energy" | "voltage") => d.group == Electricity,
+                Some("battery") => matches!(d.group, Ups | Diagnostics | Purifier),
+                _ => false,
+            };
+            if !allowed
+                || !valid_measurement
+                || (d.measurement.is_some() && domain != "sensor")
+                || name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                || !ids.insert(&d.entity_id)
+                || d.label.trim().is_empty()
+                || d.label.chars().count() > 32
+                || d.label.chars().any(char::is_control)
+            {
+                return Err(ConfigError::new(format!("home_assistant.devices[{i}] needs a compatible measurement, a unique entity_id in a supported domain and a label of 1..32 characters")));
+            }
+        }
+        Ok(())
+    }
+
     pub fn entities(&self) -> impl Iterator<Item = (&'static str, &str)> {
         [
             ("living_temperature", &self.living_temperature),
@@ -657,6 +759,13 @@ impl Config {
                             | "energy"
                             | "history"
                             | "forecast"
+                            | "indoor"
+                            | "air_quality"
+                            | "electricity"
+                            | "lighting"
+                            | "purifier"
+                            | "ups"
+                            | "diagnostics"
                     )
                 })
             {
@@ -677,6 +786,7 @@ impl Config {
         {
             return Err(ConfigError::new("expected timeout_secs 1..60, snapshot_secs and Home Assistant refresh_secs 10..3600, stale_secs 60..604800 and history_hours 0..48"));
         }
+        ha.validate_devices()?;
         if ha.enabled {
             if !valid_http(&ha.url)
                 || ha.url.contains('?')
@@ -684,7 +794,7 @@ impl Config {
             {
                 return Err(ConfigError::new("Home Assistant needs a valid server URL and MIRROR_HA_TOKEN (SUPERVISOR_TOKEN in App mode)"));
             }
-            if ha.entities().next().is_none() {
+            if ha.targets().next().is_none() {
                 return Err(ConfigError::new(
                     "configure at least one Home Assistant entity or disable the provider",
                 ));
@@ -1205,11 +1315,25 @@ mod app_tests {
     }
 
     #[test]
+    fn legacy_app_options_keep_chart_and_meter_opt_in() {
+        let mut cfg=Config::app_options(r#"{"home_assistant":{"enabled":true,"co2":"sensor.fixture","history_hours":12,"power":"sensor.fixture_power","energy_enabled":false}}"#).unwrap();
+        cfg.home_assistant.token = Some("fixture".into());
+        cfg.validate().unwrap();
+        let ha = &cfg.home_assistant;
+        assert_eq!(ha.history_hours, 12);
+        assert!(ha.devices.is_empty() && ha.enabled_groups.is_empty());
+        assert_eq!(
+            ha.entities().collect::<Vec<_>>(),
+            [("co2", "sensor.fixture")]
+        );
+    }
+
+    #[test]
     fn app_locks_origin_paths_and_keeps_secrets_out_of_configuration() {
         let mut c = Config::app_options(
             r#"{"server":{"bind":"127.0.0.1:1"},"snapshot_path":"ignored",
             "home_assistant":{"enabled":true,"url":"https://example.com","token":"ignored",
-            "co2":"sensor.example_second_room_temperature"},"transit":{"api_key":"ignored"}}"#,
+            "second_room_temperature":"sensor.example_second_room_temperature","co2":"sensor.example_second_room_temperature"},"transit":{"api_key":"ignored"}}"#,
         )
         .unwrap();
         assert_eq!(c.mode, Mode::App);
@@ -1224,10 +1348,13 @@ mod app_tests {
         assert!(c.validate().is_err());
         c.home_assistant.token = Some("test".into());
         c.validate().unwrap();
-        assert_eq!(c.home_assistant.entities().count(), 6);
+        assert_eq!(c.home_assistant.entities().count(), 2);
+        c.home_assistant.power = "sensor.example_power".into();
+        c.home_assistant.energy = "sensor.example_energy".into();
+        c.home_assistant.weather = "weather.home".into();
         c.home_assistant.energy_enabled = true;
         c.home_assistant.weather_enabled = true;
-        assert_eq!(c.home_assistant.entities().count(), 9);
+        assert_eq!(c.home_assistant.entities().count(), 5);
         for id in [
             "../states",
             "device_tracker.",

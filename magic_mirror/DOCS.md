@@ -11,13 +11,17 @@ Check for updates and select **Magic Mirror → Install** from the repository. T
 ## First run
 
 1. Open **Configuration**. Keep the existing option structure. In YAML mode edit the options directly without an outer options key. The initial display uses Open-Meteo and Budapest city coordinates. Change the coordinates or disable `open_meteo` to avoid transmitting them.
-2. In **Developer Tools → States**, verify each desired sensor individually. Under `home_assistant`, replace the example values for `living_temperature`, `living_humidity`, `co2`, `air_quality`, `second_room_temperature` and `second_room_humidity`. Use sensor IDs and clear unused mappings. Set `enabled` to true only after configuration. The second room is labelled Second room. No user access token is required.
+2. In **Developer Tools → States**, verify each desired sensor individually. Under `home_assistant`, enter verified IDs for `living_temperature`, `living_humidity`, `co2`, `air_quality`, `second_room_temperature` and `second_room_humidity`. Use sensor IDs and clear unused mappings. Set `enabled` to true only after configuration. The second room is labelled Second room. No user access token is required.
 3. Save and enable **Start on boot** and **Watchdog**. Start the App, check **Log**, then select **Open Web UI**. Optionally select **Show in sidebar**. Use an administrator account for initial testing. Restart the App after configuration changes.
 4. Compare the dashboard with the selected states. CO₂ uses ppm, humidity uses percent, temperatures display in Celsius. State polls default to 60 seconds. A missing reading can mark the section unavailable while others continue. Adjust `stale_secs` for slowly reporting sensors.
 
 Supervisor grants administrator-level Core proxy access. The code only reads configured states and filtered CO₂ history. Keep Ingress authentication enabled and never share session URLs. No MQTT, device, host-network or Docker access is requested.
 
 While providers start, the display shows “Waiting for data”. Failed requests show “Unavailable” or leave cached data visible as stale. An empty calendar or departure list has its own message. A disconnected browser retries automatically.
+
+## Optional device groups
+
+Both `enabled_groups` and `devices` start empty. Use a list of group names and a list of entries with `group`, `label` and `entity_id` under `home_assistant`. For sensors, optionally set `measurement` to an expected device class such as `pm25`. Existing 0.1.3 mappings work unchanged. Leave experimental electricity disabled until the meter is verified. Add the same group names to the desired display periods. Available groups are `indoor`, `air_quality`, `electricity`, `lighting`, `purifier`, `ups` and `diagnostics`. See HA_DEVICES.md in the matching repository revision for private discovery and mapping instructions.
 
 ## Optional data
 
@@ -33,7 +37,7 @@ Check the configured local period first. By default the chart appears from 07:00
 
 In 0.1.2 the chart disappeared below two bars. The adapter skipped Recorder’s initial state and counted only changes, so a steady sensor could leave too few bars. A partial response could also erase an overlapping cached bar. An empty response advanced freshness even though no history arrived. Local tests reproduce these conditions. They do not establish which occurred on a particular installation.
 
-In 0.1.3 check the App log for `provider=history` outcomes and counts. An empty response keeps prior bars stale until they leave the window. An explicit unknown state stops accumulation. Recorder cannot distinguish a silent reporting gap from a stable value unless it records a transition. A response over 2 MiB fails without clearing the cache.
+Check the App log for `provider=history` outcomes and counts. An empty response keeps prior bars stale until they leave the window. An explicit unknown state stops accumulation. Recorder cannot distinguish a silent reporting gap from a stable value unless it records a transition. A response over 2 MiB fails without clearing the cache.
 
 ## CalDAV calendars
 

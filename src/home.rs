@@ -8,7 +8,7 @@ use tokio::sync::RwLock;
 use crate::{
     api::Status,
     backoff::{retry_after_from_response, FetchError, RetryState},
-    config::HomeConfig,
+    config::{DeviceGroup, HomeConfig},
     weather::{worst_status, Resolved},
 };
 
@@ -45,7 +45,18 @@ pub struct Snapshot {
 }
 
 #[derive(Debug, Serialize)]
+pub struct DeviceView {
+    group: DeviceGroup,
+    label: String,
+    status: Status,
+    pending: bool,
+    reading: Option<Reading>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct HomeSection {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<DeviceView>,
     pub updated_at: Option<DateTime<Utc>>,
     pub status: Status,
     pub readings: BTreeMap<String, Reading>,
@@ -69,9 +80,155 @@ struct State {
 
 #[derive(Default, Deserialize)]
 struct Attributes {
+    device_class: Option<String>,
+    brightness: Option<serde_json::Value>,
     temperature: Option<f64>,
     temperature_unit: Option<String>,
     unit_of_measurement: Option<String>,
+}
+
+fn device_reading(group: DeviceGroup, id: &str, state: State) -> Option<Reading> {
+    use DeviceGroup::*;
+    let raw = state.state.trim();
+    if state.entity_id != id || matches!(raw, "" | "unknown" | "unavailable") {
+        return None;
+    }
+    let unit = state
+        .attributes
+        .unit_of_measurement
+        .as_deref()
+        .unwrap_or("");
+    let class = state.attributes.device_class.as_deref().unwrap_or("");
+    match class {
+        "pm1" | "pm25" | "pm10" | "volatile_organic_compounds"
+            if !matches!(unit, "µg/m³" | "μg/m³" | "mg/m³") =>
+        {
+            return None
+        }
+        "volatile_organic_compounds_parts" if !matches!(unit, "ppm" | "ppb") => return None,
+        "aqi" if !matches!(unit, "" | "AQI") => return None,
+        "battery" if unit != "%" => return None,
+        _ => (),
+    }
+    let domain = id.split_once('.')?.0;
+    let (value, unit) = if domain != "sensor" {
+        let value = match raw {
+            "on" if domain == "binary_sensor" && class == "connectivity" => "Connected".to_owned(),
+            "off" if domain == "binary_sensor" && class == "connectivity" => {
+                "Disconnected".to_owned()
+            }
+            "off" => "Off".to_owned(),
+            "on" if group == Lighting => match state
+                .attributes
+                .brightness
+                .as_ref()
+                .and_then(|b| b.as_u64())
+                .filter(|b| *b <= 255)
+            {
+                Some(b) => format!("On · {}%", (b * 100 + 127) / 255),
+                None => "On".to_owned(),
+            },
+            "on" => "On".to_owned(),
+            _ => return None,
+        };
+        (value, "")
+    } else if class == "temperature" || (class.is_empty() && matches!(unit, "°C" | "°F")) {
+        if matches!(group, Electricity | AirQuality) || unit.is_empty() {
+            return None;
+        }
+        return parse_reading("temperature", id, state);
+    } else if class == "humidity" {
+        if group != Indoor && group != Diagnostics {
+            return None;
+        }
+        return parse_reading("humidity", id, state);
+    } else if class == "carbon_dioxide"
+        || (group == AirQuality && unit == "ppm" && class.is_empty())
+    {
+        if group != AirQuality && group != Diagnostics {
+            return None;
+        }
+        return parse_reading("co2", id, state);
+    } else if let Ok(v) = raw.parse::<f64>() {
+        if !v.is_finite() || (unit == "%" && !(0.0..=100.0).contains(&v)) {
+            return None;
+        }
+        match group {
+            Indoor if unit != "%" => return None,
+            Electricity
+                if !matches!(
+                    (class, unit),
+                    ("power" | "", "W" | "kW" | "MW")
+                        | ("energy" | "", "Wh" | "kWh" | "MWh")
+                        | ("voltage", "V")
+                ) =>
+            {
+                return None
+            }
+            AirQuality
+                if v < 0.
+                    || !matches!(
+                        unit,
+                        "" | "AQI" | "ppm" | "ppb" | "µg/m³" | "μg/m³" | "mg/m³"
+                    ) =>
+            {
+                return None
+            }
+            _ if unit.len() > 20 || unit.chars().any(char::is_control) => return None,
+            _ => (),
+        }
+        (v.to_string(), unit)
+    } else {
+        // Never forward arbitrary text from a diagnostic sensor.
+        let text = raw.to_ascii_lowercase();
+        let valid = match group {
+            AirQuality => matches!(
+                text.as_str(),
+                "excellent"
+                    | "good"
+                    | "fair"
+                    | "moderate"
+                    | "poor"
+                    | "very poor"
+                    | "unhealthy"
+                    | "hazardous"
+            ),
+            Purifier => matches!(
+                text.as_str(),
+                "on" | "off" | "auto" | "idle" | "sleep" | "purifying"
+            ),
+            Ups | Diagnostics => matches!(
+                text.as_str(),
+                "online"
+                    | "on line"
+                    | "on battery"
+                    | "on battery battery discharging"
+                    | "offline"
+                    | "charging"
+                    | "discharging"
+                    | "ol"
+                    | "ob"
+                    | "ol chrg"
+                    | "ob dischrg"
+                    | "ok"
+                    | "connected"
+                    | "disconnected"
+                    | "low battery"
+            ),
+            _ => false,
+        };
+        if !valid {
+            return None;
+        }
+        (raw.to_owned(), "")
+    };
+    Some(Reading {
+        value,
+        unit: unit.into(),
+        condition: None,
+        updated_at: state.last_reported.unwrap_or(state.last_updated),
+        status: Status::Fresh,
+    })
 }
 
 fn parse_reading(key: &str, id: &str, state: State) -> Option<Reading> {
@@ -222,7 +379,8 @@ pub struct HomeCache {
 impl HomeCache {
     pub async fn seed(&self, mut snap: Snapshot, cfg: &HomeConfig) {
         let mut clean = Snapshot::default();
-        for (key, id) in cfg.entities() {
+        for (key, id, _) in cfg.targets() {
+            let key = key.as_str();
             if snap.sources.get(key).map(String::as_str) != Some(id) {
                 continue;
             }
@@ -254,12 +412,28 @@ impl HomeCache {
         cfg: &HomeConfig,
         key: &str,
         id: &str,
+        device: Option<&crate::config::Device>,
         retry: &mut RetryState,
     ) -> Resolved<Reading> {
         if !retry.in_cooldown() {
             let req = client.get(format!("{}/api/states/{id}", cfg.url.trim_end_matches('/')));
-            let result = get(req, cfg, 64 * 1024).await.and_then(|s| {
-                parse_reading(key, id, s).ok_or_else(|| FetchError::Other("invalid reading".into()))
+            let result = get(req, cfg, 64 * 1024).await.and_then(|mut s: State| {
+                match device {
+                    Some(d) => {
+                        if let Some(expected) = &d.measurement {
+                            let class = s
+                                .attributes
+                                .device_class
+                                .get_or_insert_with(|| expected.clone());
+                            if class != expected {
+                                return Err(FetchError::Other("unexpected measurement".into()));
+                            }
+                        }
+                        device_reading(d.group, id, s)
+                    }
+                    None => parse_reading(key, id, s),
+                }
+                .ok_or_else(|| FetchError::Other("invalid reading".into()))
             });
             match result {
                 Ok(reading) => {
@@ -283,13 +457,18 @@ impl HomeCache {
 
     pub async fn poll(&self, client: &reqwest::Client, cfg: &HomeConfig) {
         let mut retries = BTreeMap::new();
+        let targets: Vec<_> = cfg.targets().collect();
         loop {
-            for (key, id) in cfg.entities() {
+            for (key, id, group) in &targets {
+                let key = key.as_str();
                 let retry = retries.entry(key).or_insert_with(retry_policy);
-                let (value, status) = self.resolve(client, cfg, key, id, retry).await.into_parts();
+                let (value, status) = self
+                    .resolve(client, cfg, key, id, *group, retry)
+                    .await
+                    .into_parts();
                 let mut guard = self.snapshot.write().await;
                 let snap = guard.get_or_insert_with(Snapshot::default);
-                snap.sources.insert(key.into(), id.into());
+                snap.sources.insert(key.into(), (*id).into());
                 snap.attempted.insert(key.into());
                 if let Some(mut reading) = value {
                     reading.status = status;
@@ -412,8 +591,8 @@ impl HomeCache {
     pub async fn build_home_section(&self, cfg: &HomeConfig, now: DateTime<Utc>) -> HomeSection {
         let mut snap = self.last_good().await.unwrap_or_default();
         let mut status = Status::Fresh;
-        for (key, _) in cfg.entities() {
-            let part = if let Some(r) = snap.readings.get_mut(key) {
+        for (key, _, _) in cfg.targets() {
+            let part = if let Some(r) = snap.readings.get_mut(&key) {
                 if (now - r.updated_at).num_seconds() > cfg.stale_secs
                     || r.updated_at > now + chrono::Duration::minutes(5)
                 {
@@ -450,7 +629,21 @@ impl HomeCache {
             .copied()
             .filter(|key| !snap.attempted.contains(*key) && !snap.readings.contains_key(*key))
             .collect();
+        let devices = cfg
+            .active_devices()
+            .map(|(key, d)| {
+                let reading = snap.readings.remove(&key);
+                DeviceView {
+                    pending: reading.is_none() && !snap.attempted.contains(&key),
+                    group: d.group,
+                    label: d.label.clone(),
+                    status: reading.as_ref().map_or(Status::Unavailable, |r| r.status),
+                    reading,
+                }
+            })
+            .collect();
         HomeSection {
+            devices,
             enabled,
             pending,
             history_outcome,
@@ -458,7 +651,11 @@ impl HomeCache {
             updated_at: snap.updated_at,
             readings: snap.readings,
             history: snap.history,
-            history_hours: cfg.history_hours,
+            history_hours: if cfg.co2.is_empty() {
+                0
+            } else {
+                cfg.history_hours
+            },
             history_status,
         }
     }
@@ -476,7 +673,11 @@ mod tests {
 
     #[test]
     fn normalize_only_mapped_values() {
-        let cfg = HomeConfig::default();
+        let cfg = HomeConfig {
+            co2: "sensor.example_co2".into(),
+            weather: "weather.home".into(),
+            ..Default::default()
+        };
         for bad in ["unknown", "unavailable", "NaN", "-2", "infinity", ""] {
             let state = serde_json::from_value(
                 json!({"entity_id":cfg.co2,"state":bad,"last_updated":Utc::now()}),
@@ -514,6 +715,7 @@ mod tests {
         let cfg = HomeConfig {
             url: format!("http://{}", listener.local_addr().unwrap()),
             token: Some("fixture".into()),
+            co2: "sensor.example_co2".into(),
             ..Default::default()
         };
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -540,7 +742,7 @@ mod tests {
         let mut retry = retry_policy();
         assert!(matches!(
             cache
-                .resolve(&client, &cfg, "co2", &cfg.co2, &mut retry)
+                .resolve(&client, &cfg, "co2", &cfg.co2, None, &mut retry)
                 .await,
             Resolved::Unavailable
         ));
@@ -564,7 +766,7 @@ mod tests {
         assert_eq!(section.readings["co2"].status, Status::Stale);
         assert!(matches!(
             cache
-                .resolve(&client, &cfg, "co2", &cfg.co2, &mut retry_policy())
+                .resolve(&client, &cfg, "co2", &cfg.co2, None, &mut retry_policy())
                 .await,
             Resolved::Stale(_)
         ));
@@ -575,7 +777,11 @@ mod tests {
         let now = DateTime::parse_from_rfc3339("2026-10-25T02:00:00Z")
             .unwrap()
             .to_utc();
-        let cfg = HomeConfig::default();
+        let cfg = HomeConfig {
+            co2: "sensor.example_co2".into(),
+            weather: "weather.home".into(),
+            ..Default::default()
+        };
         let id = cfg.co2.clone();
         let app = Router::new().route(
             "/api/history/period/{time}",
@@ -655,6 +861,7 @@ mod tests {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cfg = HomeConfig {
+            co2: "sensor.fixture".into(),
             url: format!("http://{}", listener.local_addr().unwrap()),
             ..Default::default()
         };
@@ -713,5 +920,222 @@ mod tests {
         let points = aggregate(changes, 0, 10800);
         assert_eq!(points.len(), 24);
         assert!(points.iter().all(|p| p.ppm == 820. && p.time < 7200));
+    }
+
+    #[test]
+    fn device_options_are_opt_in_and_scoped() {
+        let mut cfg: crate::config::Config = toml::from_str(
+            r#"
+        [home_assistant]
+        devices=[{group="lighting",label="Lamp",entity_id="light.fixture"}]
+        "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.home_assistant.targets().count(), 0);
+        cfg.home_assistant
+            .enabled_groups
+            .push(DeviceGroup::Lighting);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.home_assistant.targets().count(), 1);
+        for id in ["light.", "light.a/b", "light.a?x", "sensor.a", "light.a,b"] {
+            cfg.home_assistant.devices[0].entity_id = id.into();
+            assert!(cfg.validate().is_err());
+        }
+        cfg.home_assistant.devices[0].entity_id = "light.fixture".into();
+        cfg.home_assistant
+            .devices
+            .push(cfg.home_assistant.devices[0].clone());
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn device_units_domains_and_statuses() {
+        use DeviceGroup::*;
+        let read = |g, id: &str, value: &str, attrs: serde_json::Value| {
+            let state = serde_json::from_value(
+                json!({"entity_id":id,"state":value,"attributes":attrs,"last_updated":Utc::now()}),
+            )
+            .unwrap();
+            device_reading(g, id, state).map(|r| format!("{}{}", r.value, r.unit))
+        };
+        for (g, id, value, attrs, expected) in [
+            (
+                Indoor,
+                "sensor.a",
+                "68",
+                json!({"unit_of_measurement":"°F"}),
+                "20°C",
+            ),
+            (
+                AirQuality,
+                "sensor.a",
+                "12",
+                json!({"unit_of_measurement":"µg/m³"}),
+                "12µg/m³",
+            ),
+            (
+                Electricity,
+                "sensor.a",
+                "1.20",
+                json!({"unit_of_measurement":"kWh"}),
+                "1.2kWh",
+            ),
+            (
+                Lighting,
+                "light.a",
+                "on",
+                json!({"brightness":128}),
+                "On · 50%",
+            ),
+            (Lighting, "light.a", "off", json!({"brightness":255}), "Off"),
+            (Lighting, "light.a", "on", json!({"brightness":999}), "On"),
+            (Purifier, "fan.a", "on", json!({}), "On"),
+            (Ups, "sensor.a", "On Battery", json!({}), "On Battery"),
+            (Diagnostics, "binary_sensor.a", "off", json!({}), "Off"),
+            (
+                Diagnostics,
+                "binary_sensor.a",
+                "off",
+                json!({"device_class":"connectivity"}),
+                "Disconnected",
+            ),
+            (
+                Diagnostics,
+                "binary_sensor.a",
+                "on",
+                json!({"device_class":"connectivity"}),
+                "Connected",
+            ),
+            (
+                Diagnostics,
+                "sensor.a",
+                "88",
+                json!({"device_class":"battery","unit_of_measurement":"%"}),
+                "88%",
+            ),
+            (
+                Diagnostics,
+                "sensor.a",
+                "12.5",
+                json!({"device_class":"voltage","unit_of_measurement":"V"}),
+                "12.5V",
+            ),
+            (
+                Indoor,
+                "sensor.a",
+                "46",
+                json!({"device_class":"humidity","unit_of_measurement":"%"}),
+                "46%",
+            ),
+            (
+                AirQuality,
+                "sensor.a",
+                "800",
+                json!({"device_class":"carbon_dioxide","unit_of_measurement":"ppm"}),
+                "800ppm",
+            ),
+            (
+                Electricity,
+                "sensor.a",
+                "250",
+                json!({"device_class":"power","unit_of_measurement":"W"}),
+                "250W",
+            ),
+            (
+                Electricity,
+                "sensor.a",
+                "230.1",
+                json!({"device_class":"voltage","unit_of_measurement":"V"}),
+                "230.1V",
+            ),
+            (Lighting, "light.a", "on", json!({}), "On"),
+        ] {
+            assert_eq!(read(g, id, value, attrs).as_deref(), Some(expected))
+        }
+        assert!(read(
+            Electricity,
+            "sensor.a",
+            "230",
+            json!({"device_class":"power","unit_of_measurement":"V"})
+        )
+        .is_none());
+        for (g, value, unit) in [
+            (Indoor, "101", "%"),
+            (Electricity, "24", "V"),
+            (AirQuality, "NaN", "ppm"),
+            (Ups, "unavailable", ""),
+            (Diagnostics, "private", ""),
+        ] {
+            assert!(read(g, "sensor.a", value, json!({"unit_of_measurement":unit})).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn device_poll_is_allowlisted_and_restores_only_matching_sources() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let app=Router::new().route("/api/states/{id}",route(move |axum::extract::Path(id):axum::extract::Path<String>|{
+            let seen=seen.clone();
+            async move {
+                let mut calls=seen.lock().unwrap();
+                calls.push(id.clone());
+                if calls.len()==1 {return Err(axum::http::StatusCode::NOT_FOUND)}
+                Ok(axum::Json(json!({"entity_id":id,"state":"22","last_updated":Utc::now(),"attributes":{"unit_of_measurement":"°C","latitude":1}})))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg: HomeConfig = serde_json::from_value(
+            json!({"enabled":true,"enabled_groups":["indoor"],"devices":[
+                {"entity_id":"sensor.a","label":"A","group":"indoor","measurement":"temperature"},
+                {"entity_id":"sensor.b","label":"B","group":"indoor"},
+                {"entity_id":"light.a","label":"C","group":"lighting"}
+            ]}),
+        )
+        .unwrap();
+        cfg.url = format!("http://{}", listener.local_addr().unwrap());
+        cfg.token = Some("fixture".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cache = HomeCache::default();
+        let client = reqwest::Client::new();
+        tokio::select! {
+            _=cache.poll(&client,&cfg)=>panic!("poll exited"),
+            _=tokio::time::sleep(Duration::from_secs(3))=>panic!("poll timed out"),
+            _=async {while cache.last_good().await.is_none_or(|s|s.sources.len()<2){tokio::time::sleep(Duration::from_millis(5)).await}}=>{}
+        }
+        assert_eq!(*calls.lock().unwrap(), ["sensor.a", "sensor.b"]);
+        let cold = HomeCache::default()
+            .build_home_section(&cfg, Utc::now())
+            .await;
+        assert!(cold.devices.iter().all(|d| d.pending));
+        let section = cache.build_home_section(&cfg, Utc::now()).await;
+        assert_eq!(section.devices[0].status, Status::Unavailable);
+        assert_eq!(section.devices[1].status, Status::Fresh);
+        let wire = serde_json::to_string(&section).unwrap();
+        assert!(
+            !wire.contains("sensor.") && !wire.contains("latitude") && section.readings.is_empty()
+        );
+        assert!(!section.devices[0].pending);
+        tokio::select! {
+            _=cache.poll(&client,&cfg)=>panic!("poll exited"),
+            _=tokio::time::sleep(Duration::from_secs(3))=>panic!("recovery timed out"),
+            _=async {while cache.last_good().await.unwrap().readings.len()<2 {tokio::time::sleep(Duration::from_millis(5)).await}}=>{}
+        }
+        assert_eq!(
+            cache.build_home_section(&cfg, Utc::now()).await.status,
+            Status::Fresh
+        );
+        let snap = cache.last_good().await.unwrap();
+        let restored = HomeCache::default();
+        restored.seed(snap.clone(), &cfg).await;
+        assert_eq!(
+            restored.build_home_section(&cfg, Utc::now()).await.devices[1].status,
+            Status::Stale
+        );
+        cfg.devices[1].entity_id = "sensor.c".into();
+        restored.seed(snap, &cfg).await;
+        assert_eq!(
+            restored.build_home_section(&cfg, Utc::now()).await.devices[1].status,
+            Status::Unavailable
+        );
     }
 }

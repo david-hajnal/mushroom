@@ -19,17 +19,17 @@ git diff --check
 git diff --cached --stat
 git check-ignore HA_HANDOVER.md private/home-assistant.yaml .env data/snapshot.json
 sh deploy/package-app.sh
-python3 deploy/validate-app.py v0.1.3
+python3 deploy/validate-app.py v0.1.4
 gh auth status
-git tag --list v0.1.3
-git ls-remote origin refs/tags/v0.1.3 refs/heads/codex/release-0.1.3
+git tag --list v0.1.4
+git ls-remote origin refs/tags/v0.1.4 refs/heads/feature/ha-devices
 ```
 
 Both ref checks should return no matches. Stop if either ref exists or a check fails. Use the existing local candidate branch. Leave unrelated deploy/mirror.sh changes unstaged.
 
 ```sh
-test "$(git branch --show-current)" = codex/release-0.1.3 &&
-git add -- Cargo.toml Cargo.lock Dockerfile static/index.html magic_mirror/config.yaml magic_mirror/CHANGELOG.md magic_mirror/DOCS.md RELEASE.md src/api.rs src/refresh.rs src/home.rs static/assets/app.js static/assets/style.css tests/frontend/home.test.cjs tests/app_smoke.py
+test "$(git branch --show-current)" = feature/ha-devices &&
+git add -- .github/workflows/app.yml Cargo.toml Cargo.lock Dockerfile static/index.html magic_mirror/config.yaml magic_mirror/CHANGELOG.md magic_mirror/DOCS.md RELEASE.md README.md HA_DEVICES.md config/mirror.example.toml deploy/discover-ha.sh deploy/discover-ha.jinja tests/discovery.sh src/config.rs src/main.rs src/home.rs static/assets/app.js static/assets/style.css tests/frontend/home.test.cjs tests/app_smoke.py
 git diff --cached --check
 git diff --cached --stat
 git diff --cached
@@ -39,8 +39,8 @@ git status --short -uall
 After reviewing and approving the exact changes, commit and push only the candidate branch.
 
 ```sh
-git commit -m "Prepare Magic Mirror 0.1.3"
-git push -u origin codex/release-0.1.3
+git commit -m "Prepare Magic Mirror 0.1.4"
+git push -u origin feature/ha-devices
 ```
 
 Define this helper in the same terminal. If a run has not appeared yet, wait and repeat. Check the commit and event in Actions. The branch run must pass before tagging.
@@ -54,7 +54,7 @@ watch_mirror_run() {
   test -n "$run_id" || { echo "Run not found yet"; return 1; }
   gh run watch "$run_id" --exit-status
 }
-watch_mirror_run codex/release-0.1.3
+watch_mirror_run feature/ha-devices
 ```
 
 ## Publish from the tested commit
@@ -62,11 +62,11 @@ watch_mirror_run codex/release-0.1.3
 Keep the candidate frozen. Confirm no changes since the successful branch run. The tag also triggers the separate macOS draft release workflow. That draft has its own checks and does not control App distribution.
 
 ```sh
-git diff --exit-code origin/codex/release-0.1.3 HEAD
-test "$(git rev-parse HEAD)" = "$(git rev-parse origin/codex/release-0.1.3)" &&
-  git tag -a v0.1.3 -m "Magic Mirror 0.1.3" &&
-  git push origin refs/tags/v0.1.3
-watch_mirror_run v0.1.3
+git diff --exit-code origin/feature/ha-devices HEAD
+test "$(git rev-parse HEAD)" = "$(git rev-parse origin/feature/ha-devices)" &&
+  git tag -a v0.1.4 -m "Magic Mirror 0.1.4" &&
+  git push origin refs/tags/v0.1.4
+watch_mirror_run v0.1.4
 gh run list --commit "$(git rev-parse HEAD)"
 ```
 
@@ -87,28 +87,28 @@ Alternatively use **GitHub profile → Packages → mushroom → Package setting
 Run this on the development machine. The script pulls linux/arm64 first and then linux/amd64 using isolated Docker credentials. It verifies architecture, version and release commit. Both results must be true. Record the registry digest.
 
 ```sh
-bash deploy/check-public.sh 0.1.3 "$(git rev-parse 'v0.1.3^{commit}')"
-docker buildx imagetools inspect ghcr.io/david-hajnal/mushroom:0.1.3
+bash deploy/check-public.sh 0.1.4 "$(git rev-parse 'v0.1.4^{commit}')"
+docker buildx imagetools inspect ghcr.io/david-hajnal/mushroom:0.1.4
 ```
 
 Only after successful anonymous verification, open the promotion PR. For manifest changes the promotion job repeats both pulls against the PR head. Do not add commits after tagging. Review that main has not diverged before merging.
 
 ```sh
-gh pr create --base main --head codex/release-0.1.3 --title "Release Magic Mirror 0.1.3" --body "Verified public GHCR images for ARM64 and AMD64."
-gh pr checks codex/release-0.1.3 --watch
-gh pr diff codex/release-0.1.3
+gh pr create --base main --head feature/ha-devices --title "Release Magic Mirror 0.1.4" --body "Verified public GHCR images for ARM64 and AMD64."
+gh pr checks feature/ha-devices --watch
+gh pr diff feature/ha-devices
 ```
 
 After all required checks pass and the owner approves promotion, merge the reviewed head.
 
 ```sh
-gh pr merge codex/release-0.1.3 --merge --match-head-commit "$(git rev-parse 'v0.1.3^{commit}')"
+gh pr merge feature/ha-devices --merge --match-head-commit "$(git rev-parse 'v0.1.4^{commit}')"
 git fetch origin
 git switch main
 git merge --ff-only origin/main
 ```
 
-## Upgrade from 0.1.2
+## Upgrade from 0.1.3
 
 After merge and public pull verification, run in a Home Assistant terminal with the HA CLI.
 
@@ -116,7 +116,7 @@ After merge and public pull verification, run in a Home Assistant terminal with 
 ha store reload && ha apps
 ```
 
-Check that the installed Magic Mirror App shows version 0.1.2 and offers 0.1.3. Stop if either version differs. Enter the full installed slug including the repository prefix at the prompt.
+Check that the installed Magic Mirror App shows version 0.1.3 and offers 0.1.4. Stop if either version differs. Enter the full installed slug including the repository prefix at the prompt.
 
 ```sh
 printf 'Installed Magic Mirror slug > '
@@ -127,14 +127,14 @@ case "$slug" in
 esac
 ```
 
-Keep the existing CalDAV and Recorder settings. Run in the same terminal.
+Keep the existing CalDAV, Recorder and CO₂ settings. Leave the new groups and experimental electricity off pending local verification. Run in the same terminal.
 
 ```sh
 ha apps restart "$slug"
 ha apps logs "$slug"
 ```
 
-Verify calendar events and other readings in Ingress. Keep logs private. If rollback is necessary, restore the 0.1.2 App backup.
+Verify calendar events and other readings in Ingress. Keep logs private. If rollback is necessary, restore the 0.1.3 App backup.
 
 ## Updates and rollback
 

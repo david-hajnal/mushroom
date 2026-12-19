@@ -1,6 +1,6 @@
 name: Magic Mirror
 description: Read-only household dashboard with weather, indoor climate, calendars, transit and news
-version: "0.1.3"
+version: "0.1.4"
 slug: magic_mirror
 image: ghcr.io/david-hajnal/mushroom
 url: https://github.com/david-hajnal/mushroom
@@ -26,21 +26,23 @@ options:
     weather_refresh_secs: 900
     aqi_refresh_secs: 3600
   home_assistant:
+    enabled_groups: []
+    devices: []
     enabled: false
     refresh_secs: 60
     stale_secs: 1800
     history_hours: 24
-    living_temperature: sensor.example_living_temperature
-    living_humidity: sensor.example_living_humidity
-    co2: sensor.example_co2
-    air_quality: sensor.example_air_quality
-    second_room_temperature: sensor.example_second_room_temperature
-    second_room_humidity: sensor.example_second_room_humidity
+    living_temperature: ""
+    living_humidity: ""
+    co2: ""
+    air_quality: ""
+    second_room_temperature: ""
+    second_room_humidity: ""
     energy_enabled: false
-    power: sensor.example_power
-    energy: sensor.example_energy
+    power: ""
+    energy: ""
     weather_enabled: false
-    weather: weather.home
+    weather: ""
   display:
     timezone: Europe/Budapest
     periods:
@@ -83,6 +85,13 @@ schema:
     weather_refresh_secs: int(1,)
     aqi_refresh_secs: int(1,)
   home_assistant:
+    enabled_groups:
+      - list(indoor|air_quality|electricity|lighting|purifier|ups|diagnostics)
+    devices:
+      - group: list(indoor|air_quality|electricity|lighting|purifier|ups|diagnostics)
+        label: str
+        entity_id: str
+        measurement: str?
     enabled: bool
     refresh_secs: int(10,3600)
     stale_secs: int(60,604800)
@@ -104,7 +113,7 @@ schema:
       - name: list(morning|daytime|evening|night)
         start: str
         sections:
-          - list(weather|climate|history|calendar|transit|news|forecast|energy)
+          - list(weather|climate|history|calendar|transit|news|forecast|energy|indoor|air_quality|electricity|lighting|purifier|ups|diagnostics)
   calendar:
     enabled: bool
     url: str?

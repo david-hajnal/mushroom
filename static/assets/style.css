@@ -978,3 +978,13 @@ body[data-period="night"] .mirror { opacity: 0.46; }
 }
 @keyframes waiting-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .waiting::before { animation: none; } }
+
+.device-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 1.25rem;
+  margin-top: 0.5rem;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}

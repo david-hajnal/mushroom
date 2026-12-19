@@ -1,3 +1,10 @@
+# 0.1.4
+
+- Add optional scheduled rows for rooms, air quality, experimental electricity, lights, purifiers, UPS and diagnostics. All new groups start disabled.
+- Configure individual labels and optional sensor classes. New installations start with blank entity mappings. Existing explicit mappings and CO₂ history remain supported.
+- Show loading, unavailable and cached readings independently, including after a browser disconnect.
+- Add read-only discovery tools and setup instructions in HA_DEVICES.md.
+
 # 0.1.3
 
 - Show loading, empty and unavailable states independently for enabled providers. Keep cached values visible and mark them stale on disconnection.

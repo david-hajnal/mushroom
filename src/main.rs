@@ -455,6 +455,8 @@ mod tests {
         let mut cfg = test_config();
         cfg.open_meteo = false;
         cfg.home_assistant.enabled = true;
+        cfg.home_assistant.living_temperature = "sensor.example_living_temperature".into();
+        cfg.home_assistant.co2 = "sensor.example_co2".into();
         cfg.home_assistant.url = base.clone();
         cfg.home_assistant.token = Some("test-secret".into());
         cfg.home_assistant.history_hours = 0;

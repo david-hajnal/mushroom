@@ -54,3 +54,5 @@ Rust HTTP fixtures use loopback ports. Node is only needed for frontend tests. T
 - `GET /api/v1/calendars` returns pairs of opaque ID prefixes and display names. Browser visibility preferences may need to be reselected after migration from URL-based IDs.
 
 Weather and air quality from [Open-Meteo](https://open-meteo.com/) and [CAMS](https://atmosphere.copernicus.eu/). Transit data from [BKK Zrt.](https://opendata.bkk.hu/). Data attribution under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The display filters and reformats these sources.
+
+See [Optional Home Assistant devices](HA_DEVICES.md) for owner-run discovery, supported measurements and display configuration.
