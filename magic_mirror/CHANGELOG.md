@@ -1,3 +1,7 @@
+# 0.1.6
+
+- Add optional seasonal Christmas fireplace and snowy cabin cards. Existing displays remain unchanged until enabled and scheduled.
+
 # 0.1.5
 
 - Keep unchanged lights fresh after valid reads. Preserve stale fallback across failures and restarts.

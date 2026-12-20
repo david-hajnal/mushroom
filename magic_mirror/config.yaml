@@ -1,6 +1,6 @@
 name: Magic Mirror
 description: Household dashboard with weather, indoor climate, calendars, transit and news
-version: "0.1.5"
+version: "0.1.6"
 slug: magic_mirror
 image: ghcr.io/david-hajnal/mushroom
 url: https://github.com/david-hajnal/mushroom
@@ -49,6 +49,14 @@ options:
     weather: ""
   display:
     timezone: Europe/Budapest
+    pixel_art:
+      enabled: false
+      theme: christmas
+      scenes: [fireplace, woods_cabin]
+      fps: 8
+      seasonal: true
+      start: "12-01"
+      end: "01-06"
     periods:
       - name: morning
         start: "07:00"
@@ -116,12 +124,21 @@ schema:
     weather_enabled: bool
     weather: str
   display:
+    pixel_art:
+      enabled: bool
+      theme: str
+      scenes:
+        - list(fireplace|woods_cabin)
+      fps: int(1,12)
+      seasonal: bool
+      start: str
+      end: str
     timezone: str
     periods:
       - name: list(morning|daytime|evening|night)
         start: str
         sections:
-          - list(weather|climate|history|calendar|transit|news|forecast|energy|indoor|air_quality|electricity|lighting|purifier|ups|diagnostics)
+          - list(weather|climate|history|pixel_art|calendar|transit|news|forecast|energy|indoor|air_quality|electricity|lighting|purifier|ups|diagnostics)
   calendar:
     enabled: bool
     url: str?

@@ -57,3 +57,9 @@ Rust HTTP fixtures use loopback ports. Node is only needed for frontend tests. T
 Weather and air quality from [Open-Meteo](https://open-meteo.com/) and [CAMS](https://atmosphere.copernicus.eu/). Transit data from [BKK Zrt.](https://opendata.bkk.hu/). Data attribution under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The display filters and reformats these sources.
 
 See [Optional Home Assistant devices](HA_DEVICES.md) for owner-run discovery, supported measurements and display configuration.
+
+## Seasonal pixel art
+
+To show the Christmas cards, set `enabled = true` under `[display.pixel_art]` in the [standalone template](config/mirror.example.toml) and include `"pixel_art"` in the desired `display.periods` sections. The [App guide](magic_mirror/DOCS.md#seasonal-pixel-art) explains the schedule, date range and ordered scenes. The defaults leave existing displays unchanged.
+
+For the optional browser check, run `node tests/pixel-art-browser.cjs` with Playwright and its Chromium available in the development environment. Set `CHROMIUM_PATH` to use an existing executable. The check intercepts requests with synthetic data, compares page heights and writes screenshots and 48 deterministic frames to a fresh temporary directory. In that directory, generate a six-second review loop with FFmpeg using `ffmpeg -framerate 8 -i frame%02d.png -filter_complex 'split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=none' -loop 0 christmas.gif`.

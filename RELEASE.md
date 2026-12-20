@@ -19,17 +19,17 @@ git diff --check
 git diff --cached --stat
 git check-ignore HA_HANDOVER.md private/home-assistant.yaml .env data/snapshot.json
 sh deploy/package-app.sh
-python3 deploy/validate-app.py v0.1.5
+python3 deploy/validate-app.py v0.1.6
 gh auth status
-git tag --list v0.1.5
-git ls-remote origin refs/tags/v0.1.5 refs/heads/feature/interactive-lighting
+git tag --list v0.1.6
+git ls-remote origin refs/tags/v0.1.6 refs/heads/feature/seasonal-pixel-art
 ```
 
 Both ref checks should return no matches. Stop if either ref exists or a check fails. Use the existing local candidate branch. Leave unrelated deploy/mirror.sh changes unstaged.
 
 ```sh
-test "$(git branch --show-current)" = feature/interactive-lighting &&
-git add -- Cargo.toml Cargo.lock Dockerfile static/index.html magic_mirror/config.yaml magic_mirror/CHANGELOG.md magic_mirror/DOCS.md magic_mirror/README.md RELEASE.md README.md HA_DEVICES.md deploy/validate-app.py src/api.rs src/config.rs src/main.rs src/home.rs src/lighting.rs static/assets/app.js static/assets/style.css tests/frontend/home.test.cjs tests/app_smoke.py
+test "$(git branch --show-current)" = feature/seasonal-pixel-art &&
+git add -- .dockerignore Cargo.toml Cargo.lock Dockerfile README.md RELEASE.md config/mirror.example.toml deploy/package-app.sh magic_mirror/{config.yaml,CHANGELOG.md,DOCS.md,README.md} src/{api,config}.rs static/index.html static/assets/{app.js,christmas.js,pixel-art.js,style.css} tests/frontend/pixel-art.test.cjs tests/app_smoke.py tests/pixel-art-browser.cjs
 git diff --cached --check
 git diff --cached --stat
 git diff --cached
@@ -39,8 +39,8 @@ git status --short -uall
 After reviewing and approving the exact changes, commit and push only the candidate branch.
 
 ```sh
-git commit -m "Prepare Magic Mirror 0.1.5"
-git push -u origin feature/interactive-lighting
+git commit -m "Prepare Magic Mirror 0.1.6"
+git push -u origin feature/seasonal-pixel-art
 ```
 
 Define this helper in the same terminal. If a run has not appeared yet, wait and repeat. Check the commit and event in Actions. The branch run must pass before tagging.
@@ -54,7 +54,7 @@ watch_mirror_run() {
   test -n "$run_id" || { echo "Run not found yet"; return 1; }
   gh run watch "$run_id" --exit-status
 }
-watch_mirror_run feature/interactive-lighting
+watch_mirror_run feature/seasonal-pixel-art
 ```
 
 ## Publish from the tested commit
@@ -62,11 +62,11 @@ watch_mirror_run feature/interactive-lighting
 Keep the candidate frozen. Confirm no changes since the successful branch run. The tag also triggers the separate macOS draft release workflow. That draft has its own checks and does not control App distribution.
 
 ```sh
-git diff --exit-code origin/feature/interactive-lighting HEAD
-test "$(git rev-parse HEAD)" = "$(git rev-parse origin/feature/interactive-lighting)" &&
-  git tag -a v0.1.5 -m "Magic Mirror 0.1.5" &&
-  git push origin refs/tags/v0.1.5
-watch_mirror_run v0.1.5
+git diff --exit-code origin/feature/seasonal-pixel-art HEAD
+test "$(git rev-parse HEAD)" = "$(git rev-parse origin/feature/seasonal-pixel-art)" &&
+  git tag -a v0.1.6 -m "Magic Mirror 0.1.6" &&
+  git push origin refs/tags/v0.1.6
+watch_mirror_run v0.1.6
 gh run list --commit "$(git rev-parse HEAD)"
 ```
 
@@ -87,28 +87,28 @@ Alternatively use **GitHub profile → Packages → mushroom → Package setting
 Run this on the development machine. The script pulls linux/arm64 first and then linux/amd64 using isolated Docker credentials. It verifies architecture, version and release commit. Both results must be true. Record the registry digest.
 
 ```sh
-bash deploy/check-public.sh 0.1.5 "$(git rev-parse 'v0.1.5^{commit}')"
-docker buildx imagetools inspect ghcr.io/david-hajnal/mushroom:0.1.5
+bash deploy/check-public.sh 0.1.6 "$(git rev-parse 'v0.1.6^{commit}')"
+docker buildx imagetools inspect ghcr.io/david-hajnal/mushroom:0.1.6
 ```
 
 Only after successful anonymous verification, open the promotion PR. For manifest changes the promotion job repeats both pulls against the PR head. Do not add commits after tagging. Review that main has not diverged before merging.
 
 ```sh
-gh pr create --base main --head feature/interactive-lighting --title "Release Magic Mirror 0.1.5" --body "Verified public GHCR images for ARM64 and AMD64."
-gh pr checks feature/interactive-lighting --watch
-gh pr diff feature/interactive-lighting
+gh pr create --base main --head feature/seasonal-pixel-art --title "Release Magic Mirror 0.1.6" --body "Verified public GHCR images for ARM64 and AMD64."
+gh pr checks feature/seasonal-pixel-art --watch
+gh pr diff feature/seasonal-pixel-art
 ```
 
 After all required checks pass and the owner approves promotion, merge the reviewed head.
 
 ```sh
-gh pr merge feature/interactive-lighting --merge --match-head-commit "$(git rev-parse 'v0.1.5^{commit}')"
+gh pr merge feature/seasonal-pixel-art --merge --match-head-commit "$(git rev-parse 'v0.1.6^{commit}')"
 git fetch origin
 git switch main
 git merge --ff-only origin/main
 ```
 
-## Upgrade from 0.1.4
+## Upgrade from 0.1.5
 
 After merge and public pull verification, run in a Home Assistant terminal with the HA CLI.
 
@@ -116,7 +116,7 @@ After merge and public pull verification, run in a Home Assistant terminal with 
 ha store reload && ha apps
 ```
 
-Check that the installed Magic Mirror App shows version 0.1.4 and offers 0.1.5. Stop if either version differs. Enter the full installed slug including the repository prefix at the prompt.
+Check that the installed Magic Mirror App shows version 0.1.5 and offers 0.1.6. Stop if either version differs. Enter the full installed slug including the repository prefix at the prompt.
 
 ```sh
 printf 'Installed Magic Mirror slug > '
@@ -134,7 +134,7 @@ ha apps restart "$slug"
 ha apps logs "$slug"
 ```
 
-Verify calendar events and other readings in Ingress. Keep logs private. If rollback is necessary, restore the 0.1.4 App backup.
+Verify calendar events and other readings in Ingress. Keep logs private. If rollback is necessary, restore the 0.1.5 App backup.
 
 ## Updates and rollback
 

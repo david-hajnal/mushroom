@@ -105,3 +105,37 @@ The server checks power again before adjustments, then sends one light action an
 3. With a simulator, verify explicit power, both slider limits, a drag across a dashboard refresh, and readback before the next poll. Check unsupported controls and off-state lockout.
 4. Simulate delayed updates, a rejected service and an unavailable entity. Check feedback, independent rows, stale restart and recovery. Confirm direct, cross-origin and standalone writes fail.
 5. For immediate rollback, disable either control switch and restart. To revert the version, restore the 0.1.4 App backup including its settings and data. Verify passive rows after recovery.
+
+## Seasonal pixel art
+
+The Christmas cards start disabled. Merge these keys into your existing `display` options. Keep your own timezone, start times and functional sections as needed. The example shows a recommended schedule.
+
+```yaml
+display:
+  timezone: Europe/Budapest
+  pixel_art:
+    enabled: true
+    theme: christmas
+    scenes: [fireplace, woods_cabin]
+    fps: 8
+    seasonal: true
+    start: "12-01"
+    end: "01-06"
+  periods:
+    - name: morning
+      start: "07:00"
+      sections: [weather, climate, history, calendar, pixel_art, transit, lighting]
+    - name: daytime
+      start: "09:00"
+      sections: [weather, climate, calendar, pixel_art, transit, news, lighting]
+    - name: evening
+      start: "18:00"
+      sections: [weather, climate, history, calendar, forecast, pixel_art, lighting]
+    - name: night
+      start: "20:00"
+      sections: [weather, climate]
+```
+
+Choose one or both distinct scenes in left-to-right order. Set `fps` from 1 to 12. Dates use quoted MM-DD values in the display timezone. Both endpoints count, including ranges across New Year. The example runs from December 1 through January 6. Set `seasonal: false` for year-round use. Only periods listing `pixel_art` can show the cards. The dashboard rechecks on its existing refresh cycle, normally within 15 seconds of midnight or a period change.
+
+The cards use spare agenda space and disappear when content needs the room. Amber squares are decorative. Reduced motion keeps a still frame. All graphics are drawn locally and require no additional provider or device access.

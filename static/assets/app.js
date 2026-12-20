@@ -976,10 +976,16 @@ function renderIndoor(home, visible) {
   $("indoor").hidden = rooms.hidden && $("air").hidden && !energy && !devices;
 }
 
+let artModule;
 function renderPresentation(d) {
   const period = periodAt(d.periods, state.tz, new Date());
   document.body.dataset.period = period.name;
   const visible = new Set(period.sections);
+  if (d.pixel_art || artModule) {
+    artModule ??= import("./pixel-art.js");
+    artModule.then(({ update }) => update(visible.has("pixel_art") && d.pixel_art, state.tz, new Date()))
+      .catch(() => { artModule = null; });
+  }
   for (const name of ["calendar", "transit", "news"]) {
     $(name).hidden = !visible.has(name) || !enabled(d, name);
     $(name).classList.toggle("stale", d[name].status === "stale");

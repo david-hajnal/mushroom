@@ -119,3 +119,13 @@ power = ""
 energy = ""
 weather_enabled = false
 weather = ""
+
+# Also add "pixel_art" to the desired display.periods sections.
+[display.pixel_art]
+enabled = false
+theme = "christmas"
+scenes = ["fireplace", "woods_cabin"]
+fps = 8
+seasonal = true
+start = "12-01"
+end = "01-06"

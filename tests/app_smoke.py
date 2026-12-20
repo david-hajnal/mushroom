@@ -84,6 +84,8 @@ def check(path, containers):
     assert config["ingress_port"] == 8099 and config["homeassistant_api"]
     assert not any(config.get(k) for k in ("ports", "host_network", "privileged", "map", "docker_api"))
     options = config["options"]
+    options["display"]["pixel_art"].update(enabled=True, scenes=["woods_cabin"], fps=6)
+    options["display"]["periods"][0]["sections"].append("pixel_art")
     # Simulate an enabled pre-0.1.2 calendar without a server URL.
     options["calendar"].pop("url")
     options["calendar"].update(enabled=True, username="fixture")
@@ -116,6 +118,11 @@ def check(path, containers):
     print("Mock App usage:", docker("stats", "--no-stream", "--format", "{{.MemUsage}}", app))
     body = get("api/v1/dashboard")
     data = json.loads(body)
+    assert data["pixel_art"] == dict(scenes=["woods_cabin"], fps=6, seasonal=True,
+                                     start="12-01", end="01-06")
+    assert "pixel_art" in data["periods"][0]["sections"]
+    assert "christmas.js" in get("assets/pixel-art.js")
+    assert "woods_cabin" in get("assets/christmas.js")
     assert data["providers"]["home_assistant"] == "fresh"
     assert data["providers"]["calendar"] == "unavailable"
     home = data["home_assistant"]
