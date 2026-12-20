@@ -10,7 +10,7 @@ sed '/^image:/d' magic_mirror/config.yaml > "$stage/config.yaml"
 root=$PWD
 tar -czf target/magic_mirror.tar.gz \
     Dockerfile .dockerignore Cargo.toml Cargo.lock src/*.rs static/index.html \
-    static/assets/app.js static/assets/style.css static/assets/icons/*.svg \
+    static/assets/app.js static/assets/pixel-art.js static/assets/christmas.js static/assets/style.css static/assets/icons/*.svg \
     static/assets/fonts/*.woff2 deploy/app-entrypoint.sh \
     -C "$root/magic_mirror" README.md DOCS.md CHANGELOG.md \
     -C "$stage" config.yaml

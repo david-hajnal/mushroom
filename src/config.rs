@@ -331,6 +331,7 @@ pub struct ServerConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct DisplayConfig {
+    pub pixel_art: PixelArt,
     pub periods: Vec<Period>,
     /// IANA timezone used to stamp the dashboard payload, e.g. `Europe/Budapest`.
     pub timezone: String,
@@ -542,12 +543,66 @@ impl Default for ServerConfig {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PixelArt {
+    #[serde(skip_serializing)]
+    pub enabled: bool,
+    #[serde(skip_serializing)]
+    theme: String,
+    scenes: Vec<String>,
+    fps: u8,
+    seasonal: bool,
+    start: String,
+    end: String,
+}
+impl Default for PixelArt {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            theme: "christmas".into(),
+            scenes: vec!["fireplace".into(), "woods_cabin".into()],
+            fps: 8,
+            seasonal: true,
+            start: "12-01".into(),
+            end: "01-06".into(),
+        }
+    }
+}
+impl PixelArt {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.theme != "christmas"
+            || !(1..=2).contains(&self.scenes.len())
+            || self
+                .scenes
+                .iter()
+                .any(|s| !matches!(s.as_str(), "fireplace" | "woods_cabin"))
+            || (self.scenes.len() == 2 && self.scenes[0] == self.scenes[1])
+        {
+            return Err(ConfigError::new("display.pixel_art requires christmas and one or two distinct scenes (fireplace, woods_cabin)"));
+        }
+        if !(1..=12).contains(&self.fps) {
+            return Err(ConfigError::new("display.pixel_art.fps must be 1–12"));
+        }
+        for date in [&self.start, &self.end] {
+            let valid = chrono::NaiveDate::parse_from_str(&format!("2000-{date}"), "%Y-%m-%d")
+                .is_ok_and(|d| d.format("%m-%d").to_string() == *date);
+            if !valid {
+                return Err(ConfigError::new(
+                    "display.pixel_art start and end require valid MM-DD dates",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 impl Default for DisplayConfig {
     fn default() -> Self {
         Self {
             timezone: "Europe/Budapest".to_string(),
             locale: "en-GB".to_string(),
             periods: periods(),
+            pixel_art: PixelArt::default(),
         }
     }
 }
@@ -753,6 +808,7 @@ impl Config {
     /// to change. A missing config file is *not* an error (defaults apply); this
     /// only rejects values that are present but wrong.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.display.pixel_art.validate()?;
         if self.display.timezone.parse::<chrono_tz::Tz>().is_err() {
             return Err(ConfigError::new(
                 "display.timezone must be an IANA timezone such as Europe/Budapest",
@@ -781,6 +837,7 @@ impl Config {
                             | "air_quality"
                             | "electricity"
                             | "lighting"
+                            | "pixel_art"
                             | "purifier"
                             | "ups"
                             | "diagnostics"
@@ -1387,6 +1444,44 @@ mod app_tests {
         ] {
             c.home_assistant.co2 = id.into();
             assert!(c.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn seasonal_options_are_opt_in_and_ordered() {
+        let legacy = Config::app_options("{}").unwrap();
+        assert!(!legacy.display.pixel_art.enabled);
+        let mut cfg = Config::app_options(
+            r#"{"display":{"pixel_art":{"enabled":true,"scenes":["woods_cabin","fireplace"]}}}"#,
+        )
+        .unwrap();
+        cfg.display.periods[0].sections.push("pixel_art".into());
+        cfg.validate().unwrap();
+        let art = &mut cfg.display.pixel_art;
+        assert!(art.enabled);
+        assert_eq!(art.scenes, ["woods_cabin", "fireplace"]);
+        assert_eq!(art.fps, 8);
+        art.scenes.pop();
+        art.start = "02-29".into();
+        art.validate().unwrap();
+        for fps in [0, 1, 12, 13] {
+            art.fps = fps;
+            assert_eq!(art.validate().is_ok(), matches!(fps, 1 | 12));
+        }
+        art.fps = 8;
+        for bad in ["12-32", "02-30", "13-01", "1-01", "01-1", "00-00"] {
+            art.end = bad.into();
+            assert!(art.validate().is_err());
+        }
+        art.end = "03-01".into();
+        for names in [
+            "",
+            "unknown",
+            "fireplace fireplace",
+            "woods_cabin fireplace woods_cabin",
+        ] {
+            art.scenes = names.split_whitespace().map(str::to_owned).collect();
+            assert!(art.validate().is_err());
         }
     }
 

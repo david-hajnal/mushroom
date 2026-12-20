@@ -18,6 +18,8 @@ pub enum Status {
 pub struct Dashboard {
     pub enabled: Vec<&'static str>,
     pub pending: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pixel_art: Option<crate::config::PixelArt>,
     pub periods: Vec<crate::config::Period>,
     pub home_assistant: Option<crate::home::HomeSection>,
     pub forecast: Option<crate::weather::ForecastDay>,
@@ -281,6 +283,11 @@ pub async fn dashboard(
         pending,
         generated_at: now,
         timezone: cfg.display.timezone.clone(),
+        pixel_art: cfg
+            .display
+            .pixel_art
+            .enabled
+            .then(|| cfg.display.pixel_art.clone()),
         periods: cfg.display.periods.clone(),
         calendar,
         weather,

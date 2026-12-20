@@ -1022,3 +1022,47 @@ body[data-period="night"] .mirror { opacity: 0.46; }
 #light-panel label { flex: 1 1 14rem; min-width: 0; }
 #light-panel input { display: block; width: 100%; margin: 0; height: 2.75rem; accent-color: var(--accent); }
 .light-status { color: var(--accent); }
+
+#pixel-art {
+  grid-area: calendar;
+  contain: size;
+  position: relative;
+  pointer-events: none;
+  overflow: hidden;
+}
+.pixel-cards {
+  position: relative;
+  margin: auto;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 8px;
+}
+.pixel-cards > div {
+  background: #0d0d0d;
+  border: 1px solid #242424;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.pixel-cards canvas {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 11;
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+}
+.pixel-cards > div > div {
+  border-top: 1px solid #1a1a1a;
+  padding: 4px 8px;
+  color: #8c8c8c;
+  font: 12px/14px var(--font-mono);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.pixel-cards > div > div::after {
+  content: "";
+  width: 8px;
+  height: 8px;
+  background: #e5a93c;
+}

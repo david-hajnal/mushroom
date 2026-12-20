@@ -20,3 +20,6 @@ static/assets/fonts/*
 !deploy/
 deploy/*
 !deploy/app-entrypoint.sh
+
+!static/assets/pixel-art.js
+!static/assets/christmas.js
