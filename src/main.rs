@@ -66,7 +66,12 @@ async fn supervisor_only(req: Request<Body>, next: middleware::Next) -> Response
     if peer.is_none_or(|p| p.0.ip() != std::net::Ipv4Addr::new(172, 30, 32, 2)) {
         return axum::response::IntoResponse::into_response(axum::http::StatusCode::FORBIDDEN);
     }
-    next.run(req).await
+    let mut res = next.run(req).await;
+    res.headers_mut().append(
+        header::CONTENT_SECURITY_POLICY,
+        "frame-ancestors 'self'".parse().unwrap(),
+    );
+    res
 }
 
 async fn bounded_body(
@@ -101,6 +106,10 @@ fn router(state: Arc<refresh::AppState>) -> Router {
     let static_dir = &state.config.static_dir;
     let app = Router::new()
         .route("/api/v1/dashboard", get(api::dashboard))
+        .route(
+            "/api/v1/lighting/{key}",
+            axum::routing::post(home::command).layer(axum::extract::DefaultBodyLimit::max(512)),
+        )
         .route("/api/v1/health", get(api::health))
         .route("/api/v1/calendars", get(api::calendars))
         .route_service("/", ServeFile::new(format!("{static_dir}/index.html")))
@@ -500,7 +509,8 @@ mod tests {
         let saved = std::fs::read_to_string(&cfg.snapshot_path).unwrap();
         assert!(!saved.contains("test-secret"));
         let restored = AppState::new(cfg.clone()).await;
-        let Json(d) = crate::api::dashboard(axum::extract::State(restored)).await;
+        let Json(d) =
+            crate::api::dashboard(axum::extract::State(restored), Default::default()).await;
         assert_eq!(d.news.status, crate::api::Status::Stale);
         assert_eq!(
             d.home_assistant.unwrap().readings["living_temperature"].status,

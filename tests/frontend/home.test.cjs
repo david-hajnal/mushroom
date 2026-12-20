@@ -201,3 +201,159 @@ test("device rows respect periods, preserve text and isolate missing readings", 
   assert.equal(context.renderDevices([], new Set(["indoor"])), false);
   assert.equal(panel.children.length, 0);
 });
+
+function lights() {
+  const { ctx, nodes } = display();
+  const panel = nodes["light-panel"];
+  const element = ctx.document.createElement;
+  ctx.document.createElement = tag => {
+    const node = element();
+    node.tag = tag;
+    node.setAttribute = (k, v) => { node[k] = v; };
+    node.focus = () => { ctx.document.activeElement = node; };
+    node.append = (...children) => {
+      for (const child of children) child.parentElement = node;
+      node.children.push(...children);
+    };
+    return node;
+  };
+  panel.contains = () => true;
+  let timer;
+  ctx.setTimeout = (fn, delay) => { timer = { fn, delay }; };
+  ctx.clearTimeout = () => { timer = null; };
+  const requests = [];
+  ctx.AbortSignal = AbortSignal;
+  ctx.fetch = (url, opts) => new Promise(resolve => requests.push({ url, opts, resolve }));
+  ctx.fetchDashboard = async () => {};
+  const device = (key, on) => ({
+    group: "lighting", label: key, control: [key, 15], status: "fresh",
+    reading: { value: on ? "On" : "Off", unit: "", light: {
+      on, percent: 45, dimmable: true, bounds: [2700, 5500], kelvin: 4000,
+    } },
+  });
+  const devices = [device("one", true), device("two", false)];
+  const render = () => ctx.renderDevices(devices, new Set(["lighting"]));
+  const buttons = () => nodes.devices.children[0].children.slice(1);
+  render();
+  return { ctx, devices, render, panel, buttons, requests, timer: () => timer };
+}
+
+test("passive lights stay text-only and stale lights cannot open", () => {
+  const { devices, render, buttons } = lights();
+  delete devices[0].control;
+  devices[1].status = "stale";
+  render();
+  assert.deepEqual(buttons().map(b => b.tag), ["span", "span"]);
+});
+
+test("one inline switch, keyboard dismissal, focus return and inactivity", () => {
+  const { ctx, panel, buttons, timer, requests } = lights();
+  buttons()[0].onclick();
+  assert.equal(ctx.document.activeElement.role, "switch");
+  assert.equal(panel.children[1]["aria-checked"], "true");
+  buttons()[1].onclick();
+  assert.equal(panel.children[0].textContent, "two");
+  assert.equal(panel.children[4].children[1].disabled, true);
+  panel.onkeydown({ key: "Escape" });
+  assert.equal(panel.hidden, true);
+  assert.equal(ctx.document.activeElement, buttons()[1]);
+  buttons()[0].onclick();
+  assert.equal(timer().delay, 15000);
+  timer().fn();
+  assert.equal(panel.hidden, true);
+  assert.equal(requests.length, 0);
+});
+
+test("capabilities and device bounds determine available ranges", () => {
+  const { devices, render, buttons, panel } = lights();
+  buttons()[0].onclick();
+  const temp = panel.children[5].children[1];
+  assert.deepEqual([temp.min, temp.max], [2700, 5500]);
+  Object.assign(devices[0].reading.light, { bounds: null, dimmable: false });
+  render();
+  assert.ok(panel.children[4].hidden && panel.children[5].hidden);
+});
+
+test("dragging survives a poll, commits once and rolls back after failure", async () => {
+  const { devices, render, buttons, panel, requests } = lights();
+  buttons()[0].onclick();
+  const [label, input] = panel.children[4].children;
+  for (let value = 46; value <= 70; value++) {
+    input.value = value;
+    input.oninput();
+  }
+  devices[0].reading.light.percent = 50;
+  render();
+  assert.equal(input.value, 70);
+  assert.equal(label.textContent, "Brightness 70%");
+  assert.equal(requests.length, 0);
+  input.onchange();
+  assert.equal(requests.length, 1);
+  assert.deepEqual(JSON.parse(requests[0].opts.body), { brightness_pct: 70 });
+  assert.equal(panel.children[1].disabled, true);
+  assert.match(panel.children[3].textContent, /Applying/);
+  requests[0].resolve({ ok: false });
+  await new Promise(setImmediate);
+  assert.equal(input.value, 50);
+  assert.match(panel.children[3].textContent, /Not confirmed/);
+});
+
+test("a late response cannot overwrite a different light's command", async () => {
+  const { buttons, panel, requests } = lights();
+  buttons()[0].onclick();
+  const first = panel.children[1].onclick();
+  buttons()[1].onclick();
+  const second = panel.children[1].onclick();
+  assert.deepEqual(requests.map(r => JSON.parse(r.opts.body)), [{ on: false }, { on: true }]);
+  requests[1].resolve({ ok: true });
+  await second;
+  requests[0].resolve({ ok: false });
+  await first;
+  assert.equal(panel.children[0].textContent, "two");
+  assert.equal(panel.children[3].textContent, "");
+});
+
+test("rapid keyboard changes queue only the last Kelvin target", async () => {
+  const { buttons, panel, requests, timer } = lights();
+  buttons()[0].onclick();
+  const temp = panel.children[5].children[1];
+  for (const value of [3200, 3300, 3400]) {
+    panel.onkeydown({ key: "ArrowRight" });
+    temp.value = value;
+    temp.oninput();
+    temp.onchange();
+  }
+  assert.equal(requests.length, 1);
+  requests[0].resolve({ ok: true });
+  await new Promise(setImmediate);
+  if (timer().delay <= 250) timer().fn();
+  await new Promise(setImmediate);
+  assert.deepEqual(requests.map(r => JSON.parse(r.opts.body)), [
+    { color_temp_kelvin: 3200 }, { color_temp_kelvin: 3400 },
+  ]);
+  requests[1].resolve({ ok: true });
+  await new Promise(setImmediate);
+  assert.equal(panel.children[3].textContent, "");
+});
+
+test("an older poll completing after command readback cannot restore stale data", async () => {
+  const { ctx, nodes } = display();
+  ctx.renderAll = ctx.renderClock = () => {};
+  const requests = [];
+  ctx.fetch = url => url.endsWith("calendars")
+    ? Promise.resolve({ ok: false })
+    : new Promise(resolve => requests.push(resolve));
+  const result = percent => ({ ok: true, json: async () => ({
+    enabled: [], pending: [], providers: {}, home_assistant: {
+      devices: [{ reading: { light: { percent } } }],
+    },
+  }) });
+  const slow = ctx.fetchDashboard();
+  const readback = ctx.fetchDashboard();
+  requests[1](result(80));
+  await readback;
+  requests[0](result(20));
+  await slow;
+  assert.equal(vm.runInContext("state.dashboard.home_assistant.devices[0].reading.light.percent", ctx), 80);
+  assert.equal(nodes.connection.textContent, "");
+});

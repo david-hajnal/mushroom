@@ -64,6 +64,9 @@ validate(app["schema"], app["options"])
 require(app["schema"]["calendar"].get("url") == "str?", "Calendar URL must be optional")
 require(app["options"]["calendar"].get("url") == "", "No implicit App calendar endpoint")
 require(not app["options"]["home_assistant"]["enabled"], "Private mappings must be opt-in")
+require(app["options"]["home_assistant"]["controls"] == {
+    "enabled": False, "lighting": False, "auto_close_secs": 15
+}, "Lighting must default to passive")
 with tarfile.open("target/magic_mirror.tar.gz") as archive:
     local = yaml.safe_load(archive.extractfile("config.yaml"))
     require(local == {k: v for k, v in app.items() if k != "image"}, "Wrong fallback metadata")

@@ -196,14 +196,24 @@ async fn indoor(state: &AppState) -> Option<crate::home::HomeSection> {
     }
 }
 
-pub async fn dashboard(State(state): State<Arc<AppState>>) -> Json<Dashboard> {
+pub async fn dashboard(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Json<Dashboard> {
+    let authenticated = headers
+        .get("x-remote-user-id")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|id| !id.trim().is_empty());
     let cfg = &state.config;
     let now = now_utc();
     // Workers publish status after writing data. Read it first so a cold
     // snapshot cannot acquire a fresh status while we assemble the response.
     let meta = state.refresh.read().await.clone();
     let snap = state.snapshot().await;
-    let home_assistant = indoor(&state).await;
+    let mut home_assistant = indoor(&state).await;
+    if let Some(home) = &mut home_assistant {
+        home.configure_controls(&state.config, authenticated);
+    }
     let providers = providers(&meta, home_assistant.as_ref());
     let (current, aqi) = snap
         .weather
@@ -311,7 +321,7 @@ mod tests {
         cfg.calendar.enabled = true;
         cfg.transit.enabled = true;
         let state = AppState::new(cfg).await;
-        let cold = dashboard(State(state.clone())).await.0;
+        let cold = dashboard(State(state.clone()), Default::default()).await.0;
         assert!(cold.pending.contains(&"calendar") && cold.pending.contains(&"transit"));
         assert!(!cold.enabled.contains(&"forecast"));
         state.calendar.seed(vec![]).await;
@@ -320,7 +330,7 @@ mod tests {
             meta.status.insert("calendar", Status::Fresh);
             meta.status.insert("transit", Status::Unavailable);
         }
-        let partial = dashboard(State(state.clone())).await.0;
+        let partial = dashboard(State(state.clone()), Default::default()).await.0;
         assert!(!partial.pending.contains(&"calendar") && !partial.pending.contains(&"transit"));
         assert_eq!(partial.calendar.status, Status::Fresh);
         assert!(partial.calendar.events.is_empty());
@@ -332,7 +342,7 @@ mod tests {
             .await
             .status
             .insert("transit", Status::Fresh);
-        let recovered = dashboard(State(state)).await.0;
+        let recovered = dashboard(State(state), Default::default()).await.0;
         assert_eq!(recovered.transit.status, Status::Fresh);
         assert!(recovered.transit.departures.is_empty());
     }

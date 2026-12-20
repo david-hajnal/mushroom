@@ -102,7 +102,24 @@ pub struct Device {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
+pub struct Controls {
+    pub enabled: bool,
+    pub lighting: bool,
+    pub auto_close_secs: u64,
+}
+impl Default for Controls {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            lighting: false,
+            auto_close_secs: 15,
+        }
+    }
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct HomeConfig {
+    pub controls: Controls,
     pub enabled_groups: Vec<DeviceGroup>,
     pub devices: Vec<Device>,
     pub enabled: bool,
@@ -130,6 +147,7 @@ pub struct HomeConfig {
 impl Default for HomeConfig {
     fn default() -> Self {
         Self {
+            controls: Controls::default(),
             enabled_groups: vec![],
             devices: vec![],
             enabled: false,
@@ -785,6 +803,11 @@ impl Config {
             || !(0..=48).contains(&ha.history_hours)
         {
             return Err(ConfigError::new("expected timeout_secs 1..60, snapshot_secs and Home Assistant refresh_secs 10..3600, stale_secs 60..604800 and history_hours 0..48"));
+        }
+        if !(5..=300).contains(&ha.controls.auto_close_secs) {
+            return Err(ConfigError::new(
+                "home_assistant.controls.auto_close_secs must be 5..300",
+            ));
         }
         ha.validate_devices()?;
         if ha.enabled {

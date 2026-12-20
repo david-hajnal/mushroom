@@ -753,7 +753,142 @@ const deviceTitles = {
   lighting: "Lights", purifier: "Air purifier", ups: "UPS", diagnostics: "Diagnostics",
 };
 
+let editor = null;
+const lightButtons = new Map();
+
+function closeLight(restore = false) {
+  if (!editor) return;
+  const button = lightButtons.get(editor.key);
+  clearTimeout(editor.timer);
+  editor = null;
+  $("light-panel").hidden = true;
+  clear($("light-panel"));
+  button?.setAttribute("aria-expanded", "false");
+  if (restore) button?.focus();
+}
+
+function keepOpen(e) {
+  clearTimeout(e.timer);
+  e.timer = setTimeout(() => {
+    if (editor === e) closeLight($("light-panel").contains(document.activeElement));
+  }, e.seconds * 1000);
+}
+
+// A native range emits input for previews and change for a committed
+// gesture. Serialize commits and keep only the latest per parameter.
+async function sendLight(e, field, value) {
+  e.queue.set(field, value);
+  e.note.textContent = "Applying…";
+  if (e.pending) return;
+  e.pending = true;
+  e.power.disabled = true;
+  let failed = false;
+  while (e.queue.size && e === editor) {
+    const wait = (e.nextSend ?? 0) - Date.now();
+    if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+    if (e !== editor) break;
+    e.nextSend = Date.now() + 250;
+    const [name, target] = e.queue.entries().next().value;
+    e.queue.delete(name);
+    try {
+      const response = await fetch("./api/v1/lighting/" + encodeURIComponent(e.key), {
+        method: "POST", mode: "same-origin", redirect: "error",
+        headers: { "Content-Type": "application/json", "X-Mirror-Control": "1" },
+        signal: AbortSignal.timeout(13000),
+        body: JSON.stringify({ [name]: target }),
+      });
+      if (!response.ok) failed = true;
+    } catch { failed = true; }
+  }
+  e.pending = false;
+  if (editor !== e) {
+    if (!editor?.pending) await fetchDashboard();
+    return;
+  }
+  e.power.disabled = false;
+  e.note.textContent = failed ? "Not confirmed · check state" : "";
+  if (failed) syncLight(e, e.light);
+  await fetchDashboard();
+}
+
+function syncLight(e, light) {
+  e.light = light;
+  if (e.pending) return;
+  e.power.textContent = light.on ? "On" : "Off";
+  e.power.setAttribute("aria-checked", String(light.on));
+  for (const [field, { input, label, title, unit }] of e.sliders) {
+    if (e.dragging === field) continue;
+    const dim = field === "brightness_pct";
+    const bounds = dim ? (light.dimmable ? [1, 100] : null) : light.bounds;
+    input.parentElement.hidden = !bounds;
+    if (!bounds) continue;
+    [input.min, input.max] = bounds;
+    input.disabled = !light.on;
+    const value = dim ? light.percent : light.kelvin;
+    input.value = value ?? bounds[0];
+    label.textContent = title + (light.on && value != null ? value + unit : "—");
+  }
+}
+
+function openLight(device) {
+  const [key, seconds] = device.control;
+  const toggle = editor?.key === key;
+  closeLight(toggle);
+  if (toggle) return;
+  const panel = $("light-panel");
+  const power = el("button");
+  const dismiss = el("button", null, "Close");
+  const note = el("span", "light-status");
+  note.setAttribute("role", "status");
+  const e = editor = { key, seconds, power, note, sliders: new Map(), queue: new Map() };
+  lightButtons.get(key).setAttribute("aria-expanded", "true");
+  power.setAttribute("role", "switch");
+  power.setAttribute("aria-label", device.label);
+  power.onclick = () => sendLight(e, "on", !e.light.on);
+  dismiss.onclick = () => closeLight(true);
+  panel.onkeydown = event => {
+    if (event.key === "Escape") closeLight(true);
+    else keepOpen(e);
+  };
+  panel.onpointerdown = panel.onfocusin = () => keepOpen(e);
+  panel.append(el("strong", null, device.label), power, dismiss, note);
+  for (const [field, title, unit] of [
+    ["brightness_pct", "Brightness ", "%"], ["color_temp_kelvin", "Warm → cool ", " K"],
+  ]) {
+    const wrap = el("label");
+    const label = el("span");
+    const input = el("input");
+    input.type = "range";
+    input.onpointerdown = () => { e.dragging = field; };
+    input.onpointerup = () => { e.dragging = null; };
+    input.oninput = () => {
+      keepOpen(e);
+      e.dragging = field;
+      label.textContent = title + input.value + unit;
+    };
+    input.onchange = () => {
+      e.dragging = null;
+      sendLight(e, field, Number(input.value));
+    };
+    input.onblur = input.onpointercancel = () => {
+      if (e.dragging === field) {
+        e.dragging = null;
+        syncLight(e, e.light);
+      }
+    };
+    wrap.append(label, input);
+    panel.append(wrap);
+    e.sliders.set(field, { input, label, title, unit });
+  }
+  syncLight(e, device.reading.light);
+  panel.hidden = false;
+  keepOpen(e);
+  power.focus();
+}
+
 function renderDevices(devices, visible) {
+  const focused = document.activeElement?.dataset?.light;
+  lightButtons.clear();
   const panel = $("devices");
   clear(panel);
   panel.hidden = true;
@@ -763,7 +898,8 @@ function renderDevices(devices, visible) {
     if (!items.length) continue;
     const row = el("div", "device-row");
     row.append(el("span", "room-label", title));
-    for (const { label, reading, status, pending } of items) {
+    for (const device of items) {
+      const { label, reading, status, pending, control } = device;
       let text = pending ? "Waiting for data" : "Unavailable";
       if (reading && status !== "unavailable") {
         const { value, unit } = reading;
@@ -772,11 +908,23 @@ function renderDevices(devices, visible) {
         text = display + (unit && !["°C", "%"].includes(unit) ? " " : "") + unit;
         if (status === "stale") text += " · stale";
       }
-      row.append(el("span", null, label + " " + text));
+      if (group === "lighting" && control && status === "fresh" && reading?.light) {
+        const button = el("button", "light-button", label + " " + text);
+        const [key] = control;
+        button.dataset.light = key;
+        button.setAttribute("aria-controls", "light-panel");
+        button.setAttribute("aria-expanded", String(key === editor?.key));
+        button.onclick = () => openLight(device);
+        lightButtons.set(key, button);
+        if (key === editor?.key) syncLight(editor, reading.light);
+        row.append(button);
+      } else row.append(el("span", null, label + " " + text));
     }
     panel.append(row);
     panel.hidden = false;
   }
+  if (editor && !lightButtons.has(editor.key)) closeLight();
+  if (focused) lightButtons.get(focused)?.focus();
   return !panel.hidden;
 }
 
@@ -885,16 +1033,17 @@ function disconnected(d) {
 
 async function fetchDashboard() {
   pollController?.abort();
-  pollController = new AbortController();
-  const timeout = setTimeout(() => pollController.abort(), 8_000);
+  const controller = pollController = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8_000);
   try {
     const res = await fetch("./api/v1/dashboard", {
-      signal: pollController.signal,
+      signal: controller.signal,
       headers: { Accept: "application/json" },
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     if (!data?.providers || !Array.isArray(data.enabled) || !Array.isArray(data.pending)) throw new Error("bad payload");
+    if (controller !== pollController) return;
     state.dashboard = data;
     state.tz = data.timezone || state.tz;
     state.lastSuccess = Date.now();
@@ -905,7 +1054,7 @@ async function fetchDashboard() {
     // Fetch after the dashboard has refreshed the calendar discovery cache.
     try {
       const response = await fetch("./api/v1/calendars", {
-        signal: pollController.signal,
+        signal: controller.signal,
         headers: { Accept: "application/json" },
       });
       if (response.ok) {
@@ -917,6 +1066,7 @@ async function fetchDashboard() {
       if (!calendarChoices().length) $("calendar-options").textContent = "Calendars unavailable. Retrying…";
     }
   } catch (err) {
+    if (controller !== pollController) return;
     message($("connection"), "Offline");
     disconnected(state.dashboard);
     renderAll();

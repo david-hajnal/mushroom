@@ -67,3 +67,41 @@ A disabled calendar needs no URL. Missing or invalid calendar settings leave cal
 Back up the App including its private data before updates. In the App store check for updates, review the changelog and select **Update**. Check Ingress and logs again. Cached data from /data/snapshot.json starts stale until refreshed. The default save interval is 120 seconds. Check Supervisor logs for image errors and App logs for provider failures. A provider outage should leave the watchdog healthy.
 
 If an update fails, restore only Magic Mirror from the matching backup. Preserve old version tags in GHCR for recovery. Uninstall only this App to remove it. Existing local installations have a different ID and separate data. Record settings privately and migrate manually before removing the old App.
+
+## Optional lighting controls in 0.1.5
+
+The display stays passive by default. To enable controls, merge the following example into the App options. Preserve your existing devices, groups and other settings. Replace the fictional ID with a verified individual light. Include `lighting` in the desired `display.periods[].sections`, save and restart. The schedule controls visibility only.
+
+```yaml
+home_assistant:
+  enabled: true
+  enabled_groups: [lighting]
+  devices:
+    - group: lighting
+      label: Desk
+      entity_id: light.example_desk
+  controls:
+    enabled: true
+    lighting: true
+    auto_close_secs: 15
+```
+
+Both switches default to false. The timeout defaults to 15 seconds and accepts 5–300. The App reads these settings from Supervisor options. No new environment variable or access token is required. Only explicitly mapped lights participate. Leave aggregate groups out of the mappings.
+
+**Access** Anyone who can use an authenticated Ingress session for this App can operate the enabled lights using the App's Core permissions. Check who can access the dashboard and the physical kiosk before enabling controls. Individual Core user entity permissions are not reapplied. Keep the port private and use a trusted HTTPS origin. Standalone always remains read-only, even with both switches enabled.
+
+The App checks the actual Supervisor socket peer and requires a Supervisor-provided user ID. Older Ingress versions without identity forwarding remain passive. Commands also require a matching browser origin and forwarded scheme and host, a custom request header and JSON. Missing or inconsistent proxy headers can prevent commands. Never work around this by publishing the port or fabricating identity headers.
+
+**Operation** Select one fresh light by touch, mouse or keyboard. Use the switch to turn it on or off. Dimmable lights offer 1–100%. White temperature requires the color_temp mode and valid minimum and maximum Kelvin attributes. RGB is unavailable. Sliders stay disabled while off. Adjustments preview locally and commit on release or keyboard change. Use Close or Escape to dismiss the panel.
+
+The server checks power again before adjustments, then sends one light action and reads back that light up to three times. A matching Home Assistant state confirms the display value. Some integrations report an optimistic state before hardware responds. If confirmation fails, check the device before retrying. Normal polling continues.
+
+**Freshness** A successful valid read renews the light's fetch timestamp even if its source timestamps have stayed fixed for hours. Failed, unknown and unavailable reads retain stale last-good values or show unavailable without a previous value. Restored snapshots stay stale until a successful read. Environmental sensors still age by source timestamp.
+
+### Manual verification and rollback
+
+1. Back up the 0.1.4 App and settings. In a test installation, verify passive rows with the default switches and a light unchanged beyond the stale threshold.
+2. Enable one test light. Confirm opening, switching rows, Escape, timeout, keyboard focus and the absence of writes on open or refresh.
+3. With a simulator, verify explicit power, both slider limits, a drag across a dashboard refresh, and readback before the next poll. Check unsupported controls and off-state lockout.
+4. Simulate delayed updates, a rejected service and an unavailable entity. Check feedback, independent rows, stale restart and recovery. Confirm direct, cross-origin and standalone writes fail.
+5. For immediate rollback, disable either control switch and restart. To revert the version, restore the 0.1.4 App backup including its settings and data. Verify passive rows after recovery.

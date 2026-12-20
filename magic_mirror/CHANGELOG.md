@@ -1,3 +1,8 @@
+# 0.1.5
+
+- Keep unchanged lights fresh after valid reads. Preserve stale fallback across failures and restarts.
+- Add optional Ingress controls for power, brightness and white temperature with targeted readback. Both switches default to off. Standalone stays read-only.
+
 # 0.1.4
 
 - Add optional scheduled rows for rooms, air quality, experimental electricity, lights, purifiers, UPS and diagnostics. All new groups start disabled.
