@@ -1,6 +1,6 @@
 name: Magic Mirror
-description: Read-only household dashboard with weather, indoor climate, calendars, transit and news
-version: "0.1.4"
+description: Household dashboard with weather, indoor climate, calendars, transit and news
+version: "0.1.5"
 slug: magic_mirror
 image: ghcr.io/david-hajnal/mushroom
 url: https://github.com/david-hajnal/mushroom
@@ -26,6 +26,10 @@ options:
     weather_refresh_secs: 900
     aqi_refresh_secs: 3600
   home_assistant:
+    controls:
+      enabled: false
+      lighting: false
+      auto_close_secs: 15
     enabled_groups: []
     devices: []
     enabled: false
@@ -85,6 +89,10 @@ schema:
     weather_refresh_secs: int(1,)
     aqi_refresh_secs: int(1,)
   home_assistant:
+    controls:
+      enabled: bool
+      lighting: bool
+      auto_close_secs: int(5,300)
     enabled_groups:
       - list(indoor|air_quality|electricity|lighting|purifier|ups|diagnostics)
     devices:

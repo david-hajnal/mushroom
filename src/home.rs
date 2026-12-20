@@ -1,19 +1,25 @@
-//! Read-only, allowlisted Home Assistant REST adapter. Never fetch the state list.
+//! Allowlisted Home Assistant REST adapter. Never fetch the state list.
 use std::{collections::BTreeMap, time::Duration};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
+#[path = "lighting.rs"]
+mod lighting;
 use crate::{
     api::Status,
     backoff::{retry_after_from_response, FetchError, RetryState},
     config::{DeviceGroup, HomeConfig},
     weather::{worst_status, Resolved},
 };
+pub use lighting::command;
+use lighting::Light;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Reading {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    light: Option<Light>,
     pub value: String,
     pub unit: String,
     pub updated_at: DateTime<Utc>,
@@ -46,6 +52,8 @@ pub struct Snapshot {
 
 #[derive(Debug, Serialize)]
 pub struct DeviceView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control: Option<(String, u64)>,
     group: DeviceGroup,
     label: String,
     status: Status,
@@ -80,6 +88,10 @@ struct State {
 
 #[derive(Default, Deserialize)]
 struct Attributes {
+    supported_color_modes: Option<Vec<String>>,
+    min_color_temp_kelvin: Option<u32>,
+    max_color_temp_kelvin: Option<u32>,
+    color_temp_kelvin: Option<u32>,
     device_class: Option<String>,
     brightness: Option<serde_json::Value>,
     temperature: Option<f64>,
@@ -223,6 +235,7 @@ fn device_reading(group: DeviceGroup, id: &str, state: State) -> Option<Reading>
         (raw.to_owned(), "")
     };
     Some(Reading {
+        light: (group == Lighting).then(|| Light::new(&state.attributes, raw == "on")),
         value,
         unit: unit.into(),
         condition: None,
@@ -277,6 +290,7 @@ fn parse_reading(key: &str, id: &str, state: State) -> Option<Reading> {
         v.to_string()
     };
     Some(Reading {
+        light: None,
         value,
         unit,
         condition,
@@ -373,10 +387,24 @@ fn failure(key: &str, e: &FetchError) {
 
 #[derive(Default)]
 pub struct HomeCache {
+    // Only configured keys can allocate a lock (at most 32).
+    lights: tokio::sync::Mutex<BTreeMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    last_command: tokio::sync::Mutex<Option<std::time::Instant>>,
     snapshot: RwLock<Option<Snapshot>>,
 }
 
 impl HomeCache {
+    async fn lock_light(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self
+            .lights
+            .lock()
+            .await
+            .entry(key.to_owned())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
     pub async fn seed(&self, mut snap: Snapshot, cfg: &HomeConfig) {
         let mut clean = Snapshot::default();
         for (key, id, _) in cfg.targets() {
@@ -462,26 +490,43 @@ impl HomeCache {
             for (key, id, group) in &targets {
                 let key = key.as_str();
                 let retry = retries.entry(key).or_insert_with(retry_policy);
-                let (value, status) = self
-                    .resolve(client, cfg, key, id, *group, retry)
-                    .await
-                    .into_parts();
-                let mut guard = self.snapshot.write().await;
-                let snap = guard.get_or_insert_with(Snapshot::default);
-                snap.sources.insert(key.into(), (*id).into());
-                snap.attempted.insert(key.into());
-                if let Some(mut reading) = value {
-                    reading.status = status;
-                    snap.readings.insert(key.into(), reading);
-                    if status == Status::Fresh {
-                        snap.updated_at = Some(Utc::now())
-                    }
-                }
+                let _guard = if group.is_some_and(|d| d.group == DeviceGroup::Lighting) {
+                    Some(self.lock_light(key).await)
+                } else {
+                    None
+                };
+                self.refresh_entity(client, cfg, key, id, *group, retry)
+                    .await;
             }
             tokio::time::sleep(Duration::from_secs(cfg.refresh_secs)).await;
         }
     }
 
+    async fn refresh_entity(
+        &self,
+        client: &reqwest::Client,
+        cfg: &HomeConfig,
+        key: &str,
+        id: &str,
+        device: Option<&crate::config::Device>,
+        retry: &mut RetryState,
+    ) {
+        let (value, status) = self
+            .resolve(client, cfg, key, id, device, retry)
+            .await
+            .into_parts();
+        let mut guard = self.snapshot.write().await;
+        let snap = guard.get_or_insert_with(Snapshot::default);
+        snap.sources.insert(key.into(), id.into());
+        snap.attempted.insert(key.into());
+        if let Some(mut reading) = value {
+            reading.status = status;
+            snap.readings.insert(key.into(), reading);
+            if status == Status::Fresh {
+                snap.updated_at = Some(Utc::now())
+            }
+        }
+    }
     async fn history(
         &self,
         client: &reqwest::Client,
@@ -593,9 +638,7 @@ impl HomeCache {
         let mut status = Status::Fresh;
         for (key, _, _) in cfg.targets() {
             let part = if let Some(r) = snap.readings.get_mut(&key) {
-                if (now - r.updated_at).num_seconds() > cfg.stale_secs
-                    || r.updated_at > now + chrono::Duration::minutes(5)
-                {
+                if !r.current(now, cfg.stale_secs) {
                     r.status = Status::Stale;
                 }
                 r.status
@@ -634,6 +677,7 @@ impl HomeCache {
             .map(|(key, d)| {
                 let reading = snap.readings.remove(&key);
                 DeviceView {
+                    control: None,
                     pending: reading.is_none() && !snap.attempted.contains(&key),
                     group: d.group,
                     label: d.label.clone(),
@@ -752,6 +796,7 @@ mod tests {
         snap.readings.insert(
             "co2".into(),
             Reading {
+                light: None,
                 value: "820".into(),
                 unit: "ppm".into(),
                 condition: None,

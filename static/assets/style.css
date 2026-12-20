@@ -988,3 +988,37 @@ body[data-period="night"] .mirror { opacity: 0.46; }
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
+
+.light-button, #light-panel button {
+  background: var(--panel-2);
+  border: 1px solid var(--accent-border);
+  color: var(--text);
+  font: inherit;
+  min-height: 2.75rem;
+  padding: 0.3rem 0.65rem;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.light-button[aria-expanded="true"], #light-panel [aria-checked="true"] {
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+.light-button:focus-visible, #light-panel :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+#light-panel:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.8rem;
+  align-items: center;
+  margin-top: 0.5rem;
+  padding: 0.6rem;
+  background: var(--panel);
+  border-left: 2px solid var(--accent);
+  font: 0.9rem var(--font-mono);
+  overflow-wrap: anywhere;
+}
+#light-panel label { flex: 1 1 14rem; min-width: 0; }
+#light-panel input { display: block; width: 100%; margin: 0; height: 2.75rem; accent-color: var(--accent); }
+.light-status { color: var(--accent); }

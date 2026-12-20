@@ -6,6 +6,8 @@ The 0.1.3 adapter supports two fixed room temperature/humidity pairs, CO₂ and 
 
 The extension uses the same REST client, sequential state poll, per-field retries, cache, atomic snapshot and dashboard endpoint. Each active mapping adds one GET per pass outside cooldown. Slow requests can lengthen the pass. There is no state-list request in the server. Only the original CO₂ slot requests history. The optional `home_assistant.devices` array carries group, owner label, status and a nullable reading. It is omitted when empty. Status remains the worst active reading. Pending readings show “Waiting for data”. Failed readings show “Unavailable”, and failed refreshes retain marked stale values. Snapshot reuse checks the group, list position, measurement and source ID. Reordering entries may require a fresh poll. Snapshots contain source IDs and must stay private.
 
+Lighting freshness uses the last successful valid fetch. Source timestamps remain available in `updated_at`. Other readings still age by their source timestamps. See [App lighting setup and verification](magic_mirror/DOCS.md#optional-lighting-controls-in-015) for opt-in controls and access restrictions.
+
 ## Owner-run discovery
 
 ### Browser session (including SSH proxy HTTP 401 or 403)
@@ -32,7 +34,7 @@ If access is unavailable, use an existing authenticated session at <http://homea
 | `indoor` | Temperature sensors in °C or °F and humidity in % | Choose additional rooms and short labels. °F converts to °C. |
 | `air_quality` | CO₂ in ppm, particulate mass, VOC, AQI or recognized quality text | Identify each pollutant. Reserve the existing CO₂ slot for the chart. |
 | `electricity` | Power in W, kW or MW, energy in Wh, kWh or MWh and voltage in V | Distinguish current power, import/export and meter reset period. No totals are inferred. |
-| `lighting` | Light entities with on/off state | Choose individual lights or HA groups. Brightness 0–255 becomes a rounded percentage when on. |
+| `lighting` | Light entities with on/off state | Choose individual lights. Leave aggregate groups unmapped. Brightness 0–255 becomes a rounded percentage when on. |
 | `purifier` | Fan, switch, binary sensor or sensor | Verify on/off meaning, mode and any numeric filter-life sensor separately. |
 | `ups` | Sensor or binary sensor | Verify summary status, battery charge, load and runtime units. |
 | `diagnostics` | Sensor or binary sensor | Select only non-sensitive metrics. Confirm what On means for each binary sensor. |

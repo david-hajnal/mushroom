@@ -28,6 +28,18 @@ import http.server
 import json
 
 class Core(http.server.BaseHTTPRequestHandler):
+    brightness = 128
+
+    def do_POST(self):
+        assert self.headers.get("Authorization") == "Bearer fixture-token"
+        assert self.path == "/core/api/services/light/turn_on"
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert body == {"entity_id": "light.fixture", "brightness_pct": 75}
+        Core.brightness = 191
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"[]")
+
     def do_GET(self):
         assert self.headers.get("Authorization") == "Bearer fixture-token"
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -39,8 +51,8 @@ class Core(http.server.BaseHTTPRequestHandler):
                 "attributes": {"latitude": 10, "private": "test-only"}
             }
         elif self.path == "/core/api/states/light.fixture":
-            response = {"entity_id": "light.fixture", "state": "on", "last_updated": now.isoformat(),
-                        "attributes": {"brightness": 128}}
+            response = {"entity_id": "light.fixture", "state": "on", "last_updated": (now-datetime.timedelta(hours=3)).isoformat(),
+                        "attributes": {"brightness": Core.brightness, "supported_color_modes": ["brightness"]}}
         else:
             assert self.path.startswith("/core/api/history/period/")
             assert "filter_entity_id=sensor.example_co2" in self.path
@@ -85,6 +97,7 @@ def check(path, containers):
         dict(group="lighting", label="Lamp", entity_id="light.fixture"),
         dict(group="electricity", label="Meter", entity_id="sensor.fixture_power", measurement="power"),
     ])
+    options["home_assistant"]["controls"].update(enabled=True, lighting=True)
     (path / "options.json").write_text(json.dumps(options))
 
     proxy = docker("run", "-d", *PEER, "--network-alias", "supervisor", PYTHON, "python", "-c", MOCK)
@@ -109,7 +122,27 @@ def check(path, containers):
     assert home["history_outcome"] == "success" and not home["pending"]
     assert "forecast" not in data["enabled"] and "co2" in home["enabled"]
     assert len(home["devices"]) == 1 and home["devices"][0]["reading"]["value"] == "On · 50%"
+    assert "control" not in home["devices"][0] and "light" not in home["devices"][0]["reading"]
     assert "light.fixture" not in body
+    # Only the synthetic Supervisor peer has this address on the internal network.
+    docker("exec", proxy, "python", "-c", """
+import json
+from urllib.request import Request, urlopen
+root = "http://mirror:8099/api/v1/"
+headers = {"X-Remote-User-Id": "fixture", "X-Forwarded-Host": "example.test",
+           "X-Forwarded-Proto": "https", "Origin": "https://example.test",
+           "X-Mirror-Control": "1", "Content-Type": "application/json"}
+def device():
+    with urlopen(Request(root + "dashboard", headers=headers), timeout=5) as r:
+        return json.load(r)["home_assistant"]["devices"][0]
+lamp = device()
+key, seconds = lamp["control"]
+assert seconds == 15 and lamp["reading"]["light"]["dimmable"]
+with urlopen(Request(root + "lighting/" + key, headers=headers,
+                     data=b'{"brightness_pct":75}'), timeout=10) as r:
+    assert r.status == 204
+assert device()["reading"]["light"]["percent"] == 75
+""")
     bars = home["history"]
     assert len(bars) in (3, 4) and all(bar["ppm"] == 820 for bar in bars)
     assert all(b["time"] - a["time"] == 300 for a, b in zip(bars, bars[1:]))
