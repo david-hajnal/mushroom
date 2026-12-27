@@ -200,6 +200,49 @@ function pct(instant, window) {
 }
 
 /* ------------------------------------------------------------------ *
+ * Day-grid geometry (pure, DOM-free — safe in a minimal vm context)
+ * ------------------------------------------------------------------ */
+
+// Split events into all-day and timed buckets, preserving input order.
+function classifyCalendarEvents(events) {
+  const allDay = [];
+  const timed = [];
+  for (const ev of events ?? []) {
+    (ev.all_day ? allDay : timed).push(ev);
+  }
+  return { allDay, timed };
+}
+
+// Position of a timed event inside the day window, clamped to [0, 100].
+// Events starting before the window pin to the top; events ending after
+// the window pin to the bottom; events spanning the whole window fill it.
+function eventGridGeometry(ev, window) {
+  const start = parseInstant(ev.start);
+  const end = parseInstant(ev.end);
+  if (start == null || end == null || end <= start) {
+    return { topPct: 0, heightPct: 0 };
+  }
+  const topPct = pct(start, window);
+  const bottomPct = pct(end, window);
+  return { topPct, heightPct: bottomPct - topPct };
+}
+
+// One grid line per hour boundary of the day window (7:00 through 22:00),
+// ordered ascending. Labels match the ruler's "HH:00" style.
+function hourGridLines(window) {
+  const lines = [];
+  for (let hour = DAY_START_HOUR; hour <= DAY_END_HOUR; hour++) {
+    const instant = window.start + (hour - DAY_START_HOUR) * 3_600_000;
+    lines.push({
+      hour,
+      label: `${String(hour).padStart(2, "0")}:00`,
+      topPct: pct(instant, window),
+    });
+  }
+  return lines;
+}
+
+/* ------------------------------------------------------------------ *
  * Formatting
  * ------------------------------------------------------------------ */
 
