@@ -59,7 +59,7 @@
       <div id="light-panel" role="group" aria-label="Light controls" hidden></div>
     </section>
 
-    <!-- 2. Day timeline + 3. Calendar events -->
+    <!-- 2. Calendar day grid (date header, all-day row, time grid, now indicator) -->
     <section class="calendar" id="calendar" hidden aria-label="Calendar">
       <div class="calendar-menu" id="calendar-menu" hidden>
         <button class="menu-toggle" id="menu-toggle" type="button"
@@ -73,13 +73,13 @@
           <p id="calendar-save-status" role="status">Saved in this browser.</p>
         </section>
       </div>
-      <div class="timeline" id="timeline">
-        <div class="ruler-labels" id="ruler-labels"></div>
-        <div class="ruler-track" id="ruler-track">
-          <div class="ruler-now" id="ruler-now" hidden></div>
+      <div class="events" id="events">
+        <div class="day-header" id="day-header"></div>
+        <div class="allday-row" id="allday-row"></div>
+        <div class="day-grid" id="day-grid">
+          <div class="now-line" id="now-line" hidden></div>
         </div>
       </div>
-      <div class="events" id="events"></div>
     </section>
 
     <section id="pixel-art" hidden aria-hidden="true"></section>
