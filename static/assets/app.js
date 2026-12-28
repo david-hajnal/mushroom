@@ -122,12 +122,9 @@ function initCalendarMenu() {
 
 function renderCalendar() {
   const section = visibleCalendarSection(state.dashboard?.calendar);
-  renderRuler(dayWindow(state.tz, new Date()), section?.events ?? []);
-  renderEvents(section);
+  renderDayGrid(section);
   if (section && !section.events.length) {
-    const note = el("p", "calendar-empty");
-    providerMessage(note, "calendar", "No events in visible calendars.");
-    $("events").appendChild(note);
+    $("events").appendChild(el("p", "calendar-empty", "No events in visible calendars."));
   }
 }
 
@@ -591,6 +588,72 @@ function renderEvents(section) {
 
     host.appendChild(card);
   }
+}
+
+/* ------------------------------------------------------------------ *
+ * Day grid (vertical day view — supersedes the horizontal ruler)
+ * ------------------------------------------------------------------ */
+
+function renderDayGrid(section) {
+  const host = $("events");
+  clear(host);
+  if (!section) return;
+
+  const now = new Date();
+  const window = dayWindow(state.tz, now);
+  const { allDay, timed } = classifyCalendarEvents(section.events);
+
+  // Date header: weekday + day number.
+  const parts = zonedDateParts(state.tz, now);
+  const weekday = new Intl.DateTimeFormat(state.locale, {
+    timeZone: state.tz,
+    weekday: "long",
+  }).format(now);
+  const header = el("div", "day-header");
+  header.appendChild(el("span", "day-weekday", weekday));
+  header.appendChild(el("span", "day-number", String(parts.day)));
+  header.appendChild(el("span", "day-date", fmtDay(state.tz, now)));
+  host.appendChild(header);
+
+  // All-day row: one full-width bar per all-day event.
+  const allDayRow = el("div", "allday-row");
+  for (const ev of allDay) {
+    const bar = el("div", "allday-bar");
+    bar.appendChild(el("span", "title", ev.title));
+    allDayRow.appendChild(bar);
+  }
+  host.appendChild(allDayRow);
+
+  // Time grid: one line per hour, positioned event blocks, now indicator.
+  const grid = el("div", "day-grid");
+  for (const line of hourGridLines(window)) {
+    const hourLine = el("div", "hour-line");
+    hourLine.style.top = `${line.topPct}%`;
+    hourLine.appendChild(el("span", "hour-label", line.label));
+    grid.appendChild(hourLine);
+  }
+  for (const ev of timed) {
+    const geo = eventGridGeometry(ev, window);
+    const block = el("div", "event-block");
+    block.style.top = `${geo.topPct}%`;
+    block.style.height = `${geo.heightPct}%`;
+    block.appendChild(el("span", "title", ev.title));
+    const s = parseInstant(ev.start);
+    const e = parseInstant(ev.end);
+    block.appendChild(
+      el(
+        "span",
+        "time-range",
+        `${s != null ? fmtClock(state.tz, new Date(s)) : "--:--"}–` +
+          `${e != null ? fmtClock(state.tz, new Date(e)) : "--:--"}`,
+      ),
+    );
+    grid.appendChild(block);
+  }
+  const nowLine = el("div", "now-line");
+  nowLine.style.top = `${pct(Date.now(), window)}%`;
+  grid.appendChild(nowLine);
+  host.appendChild(grid);
 }
 
 /* ------------------------------------------------------------------ *
