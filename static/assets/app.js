@@ -123,9 +123,6 @@ function initCalendarMenu() {
 function renderCalendar() {
   const section = visibleCalendarSection(state.dashboard?.calendar);
   renderDayGrid(section);
-  if (section && !section.events.length) {
-    $("events").appendChild(el("p", "calendar-empty", "No events in visible calendars."));
-  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -599,6 +596,12 @@ function renderDayGrid(section) {
   clear(host);
   if (!section) return;
 
+  if (!section.events.length) {
+    const note = el("p", "calendar-empty");
+    providerMessage(note, "calendar", "No events in visible calendars.");
+    host.appendChild(note);
+  }
+
   const now = new Date();
   const window = dayWindow(state.tz, now);
   const { allDay, timed } = classifyCalendarEvents(section.events);
@@ -610,33 +613,41 @@ function renderDayGrid(section) {
     weekday: "long",
   }).format(now);
   const header = el("div", "day-header");
+  header.id = "day-header";
   header.appendChild(el("span", "day-weekday", weekday));
   header.appendChild(el("span", "day-number", String(parts.day)));
-  header.appendChild(el("span", "day-date", fmtDay(state.tz, now)));
+  const month = new Intl.DateTimeFormat(state.locale, { timeZone: state.tz, month: "short" });
+  header.appendChild(el("span", "day-date", month.format(now)));
   host.appendChild(header);
 
   // All-day row: one full-width bar per all-day event.
   const allDayRow = el("div", "allday-row");
+  allDayRow.id = "allday-row";
   for (const ev of allDay) {
     const bar = el("div", "allday-bar");
     bar.appendChild(el("span", "title", ev.title));
+    const start = parseInstant(ev.start);
+    if (start != null) bar.appendChild(el("span", "agenda-date", fmtDay(state.tz, new Date(start))));
     allDayRow.appendChild(bar);
   }
   host.appendChild(allDayRow);
 
   // Time grid: one line per hour, positioned event blocks, now indicator.
   const grid = el("div", "day-grid");
+  grid.id = "day-grid";
   for (const line of hourGridLines(window)) {
     const hourLine = el("div", "hour-line");
     hourLine.style.top = `${line.topPct}%`;
     hourLine.appendChild(el("span", "hour-label", line.label));
     grid.appendChild(hourLine);
   }
+  host.appendChild(grid);
+  // Give simultaneous events separate columns within each overlapping group.
+  const groups = [];
+  timed.sort((a, b) => parseInstant(a.start) - parseInstant(b.start));
   for (const ev of timed) {
     const geo = eventGridGeometry(ev, window);
     const block = el("div", "event-block");
-    block.style.top = `${geo.topPct}%`;
-    block.style.height = `${geo.heightPct}%`;
     block.appendChild(el("span", "title", ev.title));
     const s = parseInstant(ev.start);
     const e = parseInstant(ev.end);
@@ -648,12 +659,44 @@ function renderDayGrid(section) {
           `${e != null ? fmtClock(state.tz, new Date(e)) : "--:--"}`,
       ),
     );
-    grid.appendChild(block);
+    if (geo.heightPct > 0) {
+      block.style.top = `${geo.topPct}%`;
+      block.style.height = `${geo.heightPct}%`;
+      let group = groups.at(-1);
+      if (!group || s >= group.end) {
+        group = { end: e, columns: [] };
+        groups.push(group);
+      }
+      group.end = Math.max(group.end, e);
+      let column = group.columns.find(c => c.end <= s);
+      if (!column) {
+        column = { blocks: [] };
+        group.columns.push(column);
+      }
+      column.end = e;
+      column.blocks.push(block);
+      grid.appendChild(block);
+    } else {
+      // The API returns a rolling, multi-day agenda. Keep events
+      // through midnight and later dates visible outside today's time axis.
+      block.className = "agenda-entry";
+      if (s != null) block.appendChild(el("span", "agenda-date", fmtDay(state.tz, new Date(s))));
+      host.appendChild(block);
+    }
+  }
+  for (const { columns } of groups) {
+    if (columns.length === 1) continue;
+    columns.forEach(({ blocks }, i) => {
+      for (const block of blocks) {
+        block.style.left = `${100 * i / columns.length}%`;
+        block.style.width = `${100 / columns.length}%`;
+      }
+    });
   }
   const nowLine = el("div", "now-line");
+  nowLine.id = "now-line";
   nowLine.style.top = `${pct(Date.now(), window)}%`;
   grid.appendChild(nowLine);
-  host.appendChild(grid);
 }
 
 /* ------------------------------------------------------------------ *

@@ -9,6 +9,7 @@ function element(tag) {
     tag,
     children: [],
     attributes: {},
+    classList: { toggle() {} },
     style: {},
     appendChild(child) { this.children.push(child); return child; },
     setAttribute(key, value) { this.attributes[key] = value; },
@@ -20,6 +21,10 @@ function frontend() {
   const hosts = { events: element('div') };
   const context = vm.createContext({
     URL,
+    Date: class extends Date {
+      constructor(...args) { super(...(args.length ? args : [Date.parse('2026-11-21T10:00:00Z')])); }
+      static now() { return Date.parse('2026-11-21T10:00:00Z'); }
+    },
     localStorage: { getItem: () => null },
     document: {
       createElement: (tag) => element(tag),
@@ -121,11 +126,15 @@ test('renderDayGrid renders a now-indicator line positioned within the window', 
 
 test('renderCalendar renders the day grid, keeps filtering, and shows the empty state', () => {
   const { run, hosts } = frontend();
-  run(`state.dashboard = {calendar: {events: ${JSON.stringify(EVENTS)}}}`);
+  run(`state.dashboard = {pending: [], providers: {calendar: "fresh"}, calendar: {events: ${JSON.stringify(EVENTS)}}}`);
   run('renderCalendar()');
   assert.equal(byClass(hosts.events, 'day-grid').length, 1);
   assert.equal(byClass(hosts.events, 'allday-bar').length, 2);
   assert.equal(byClass(hosts.events, 'calendar-empty').length, 0);
+
+  for (const id of ['day-header', 'allday-row', 'day-grid', 'now-line']) {
+    assert.equal(byClass(hosts.events, id)[0].id, id);
+  }
 
   // Hidden calendars are filtered out of the grid.
   run(`hiddenCalendars = new Set(['cal'])`);
@@ -137,4 +146,20 @@ test('renderCalendar renders the day grid, keeps filtering, and shows the empty 
     byClass(hosts.events, 'calendar-empty')[0].textContent,
     'No events in visible calendars.',
   );
+});
+
+test('later dates remain visible below the grid', () => {
+  const { run, hosts } = frontend();
+  run(`renderDayGrid({events: [{title: 'Tomorrow', start: '2026-11-22T09:00:00Z', end: '2026-11-22T10:00:00Z'}]})`);
+  assert.equal(byClass(hosts.events, 'event-block').length, 0);
+  assert.equal(byClass(hosts.events, 'agenda-entry').length, 1);
+  assert.match(byClass(hosts.events, 'agenda-date')[0].textContent, /22/);
+});
+
+test('simultaneous events share the grid without covering each other', () => {
+  const { run, hosts } = frontend();
+  run(`renderDayGrid({events: ${JSON.stringify([EVENTS[0], EVENTS[0], EVENTS[2]])}})`);
+  const blocks = byClass(hosts.events, 'event-block');
+  assert.deepEqual(blocks.map(b => b.style.left), ['0%', '50%', undefined]);
+  assert.deepEqual(blocks.map(b => b.style.width), ['50%', '50%', undefined]);
 });

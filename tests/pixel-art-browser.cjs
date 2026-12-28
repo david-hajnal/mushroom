@@ -103,6 +103,12 @@ async function check(browser) {
     [1920,1080], [390,844], [800,1280], [1280,720]]) {
     await page.setViewportSize({ width, height });
     const baseline = await open(false);
+    const grid = await page.locator("#day-grid").boundingBox();
+    const first = await page.locator("#day-grid .event-block").first().boundingBox();
+    // Budapest noon plus 25 minutes, in the 07:00–22:00 window.
+    assert.ok(grid.height > 0);
+    assert.ok(Math.abs(first.y - grid.y - grid.height * 325 / 900) < 1);
+    assert.ok(Math.abs(first.height - grid.height * 45 / 900) < 1);
     assert.equal(await cards.count(), 0);
     if (height === 1920) await snapshot("disabled");
     assert.equal(await open(true), baseline);
