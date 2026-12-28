@@ -79,10 +79,11 @@ test("refreshes reuse both canvases and layers, periods release all observers an
       getContext: () => ({ fillRect() {}, drawImage(layer) { layers.add(layer); frames++; } }),
     };
   };
-  document.getElementById = id => id === "pixel-art" ? slot : { hidden: true };
+  const hosts = { "pixel-art": slot, calendar: { hidden: true }, events: {} };
+  document.getElementById = id => hosts[id] ?? null;
   class Observer {
     constructor() { observers++; }
-    observe() {}
+    observe(target) { assert.ok(target, "observer requires a live element"); }
     disconnect() { observers--; }
   }
   const { update } = load({

@@ -82,7 +82,7 @@ function mount(slot, config) {
     sync();
   }
   const resize = new ResizeObserver(fit);
-  for (const el of [slot, calendar, events, document.getElementById("timeline")]) resize.observe(el);
+  for (const el of [slot, calendar, events]) resize.observe(el);
   fit();
   return () => {
     disposed = true;
