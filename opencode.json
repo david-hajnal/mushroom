@@ -1,0 +1,10 @@
+{
+  "mcp": {
+    "servers": {
+      "homeassistant": {
+        "type": "remote",
+        "url": "http://homeassistant.local/api/mcp"
+      }
+    }
+  }
+}
